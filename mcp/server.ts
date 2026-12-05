@@ -1,13 +1,27 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import http, { type IncomingMessage } from 'node:http';
+import { createClerkClient } from '@clerk/nextjs/server';
+import {
+  fetchAuthorizationServerMetadata,
+  generateProtectedResourceMetadata,
+  isClerkAuthInfo,
+  metadataCorsHeaders,
+  toClerkAuthInfo,
+} from '@clerk/mcp-tools/server';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { recordDiagnosticEvent, type DiagnosticStatus } from '../lib/diagnostics';
 import {
+  deriveProtectedResourceMetadataUrl,
+  resolveClerkIssuerUrl,
+  resolveMcpResourceUrl,
+} from '../lib/mcp';
+import {
   authenticateAgentHeader,
   checkUpdateStatusForAgent,
+  ensureOAuthConnectionActive,
   retrieveContextForAgent,
   saveContextUpdateForAgent,
   WorkspaceForbiddenError,
@@ -63,17 +77,91 @@ export class NeonWorkspaceMcpServer {
   private readonly sessions = new Map<string, SessionEntry>();
   private readonly host: string;
   private readonly port: number;
+  private readonly resourceUrlOverride?: string;
   private httpServer?: http.Server;
   private boundUrl?: string;
 
-  constructor(options?: { host?: string; port?: number }) {
+  constructor(options?: { host?: string; port?: number; resourceUrl?: string }) {
     this.host = options?.host ?? '127.0.0.1';
     this.port = options?.port ?? Number(process.env.MCP_PORT ?? 3100);
+    this.resourceUrlOverride = options?.resourceUrl;
   }
 
   get url(): string {
     if (!this.boundUrl) throw new Error('MCP server is not running');
     return this.boundUrl;
+  }
+
+  private getEffectiveResourceUrl(): string {
+    return this.resourceUrlOverride ?? resolveMcpResourceUrl();
+  }
+
+  private async authenticateRequest(req: IncomingMessage, requestUrl: string): Promise<
+    | { ok: true; userId: string; connectionId: string }
+    | { ok: false; reason: 'unauthorized' | 'revoked' | 'forbidden'; connectionId?: string }
+  > {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return { ok: false, reason: 'unauthorized' };
+    }
+
+    // Preserve existing local agent_connections token auth for direct/E2E tests.
+    const localAuth = await authenticateAgentHeader(authHeader);
+    if (localAuth.ok) {
+      return { ok: true, userId: localAuth.userId, connectionId: localAuth.connectionId };
+    }
+    if (localAuth.reason === 'revoked') {
+      return { ok: false, reason: 'revoked', connectionId: localAuth.connectionId };
+    }
+
+    // Verify Clerk OAuth 2.1 access tokens (rejecting session tokens and wrong-audience/issuer/expired tokens).
+    const secretKey = process.env.CLERK_SECRET_KEY;
+    const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+    if (!secretKey || !publishableKey) {
+      return { ok: false, reason: 'unauthorized' };
+    }
+
+    try {
+      const resourceUrl = this.getEffectiveResourceUrl();
+      const clerk = createClerkClient({ secretKey, publishableKey });
+      const webReq = new Request(requestUrl, {
+        method: req.method ?? 'POST',
+        headers: { authorization: authHeader },
+      });
+      const requestState = await clerk.authenticateRequest(webReq, {
+        acceptsToken: 'oauth_token',
+        audience: resourceUrl,
+      });
+      if (!requestState.isAuthenticated) {
+        return { ok: false, reason: 'unauthorized' };
+      }
+
+      const authInfo = toClerkAuthInfo(requestState.toAuth(), requestState.token);
+      if (!isClerkAuthInfo(authInfo)) {
+        return { ok: false, reason: 'unauthorized' };
+      }
+      if (!authInfo.scopes.includes('profile')) {
+        return { ok: false, reason: 'forbidden' };
+      }
+
+      const expectedIssuer = resolveClerkIssuerUrl(publishableKey);
+      const verifiedIssuer = (authInfo.extra as { auth?: { iss?: string } })?.auth?.iss;
+      if (
+        expectedIssuer &&
+        typeof verifiedIssuer === 'string' &&
+        verifiedIssuer.replace(/\/$/, '') !== expectedIssuer
+      ) {
+        return { ok: false, reason: 'unauthorized' };
+      }
+
+      const conn = await ensureOAuthConnectionActive(authInfo.extra.userId, authInfo.clientId);
+      if (!conn.allowed) {
+        return { ok: false, reason: 'revoked', connectionId: conn.connectionId };
+      }
+      return { ok: true, userId: authInfo.extra.userId, connectionId: conn.connectionId };
+    } catch {
+      return { ok: false, reason: 'unauthorized' };
+    }
   }
 
   private createMcpServer(): McpServer {
@@ -156,7 +244,8 @@ export class NeonWorkspaceMcpServer {
       'check_update_status',
       {
         title: 'Check Update Status',
-        description: 'Check whether an updateId was committed in Neon Postgres before retrying an uncertain save.',
+        description:
+          'Check whether an updateId was committed in Neon Postgres before retrying an uncertain save.',
         inputSchema: {
           updateId: z.string().min(1),
         },
@@ -217,13 +306,63 @@ export class NeonWorkspaceMcpServer {
         return;
       }
 
+      if (
+        reqUrl.pathname === '/.well-known/oauth-protected-resource/mcp' ||
+        reqUrl.pathname === '/.well-known/oauth-protected-resource'
+      ) {
+        if (req.method === 'OPTIONS') {
+          res.writeHead(200, metadataCorsHeaders);
+          res.end();
+          return;
+        }
+        const resourceUrl = this.getEffectiveResourceUrl();
+        const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+        const authServerUrl = resolveClerkIssuerUrl(publishableKey);
+        if (!authServerUrl) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Clerk issuer or publishable key not configured' }));
+          return;
+        }
+        const body = generateProtectedResourceMetadata({
+          resourceUrl,
+          authServerUrl,
+          properties: { scopes_supported: ['profile'] },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json', ...metadataCorsHeaders });
+        res.end(JSON.stringify(body));
+        return;
+      }
+
+      if (reqUrl.pathname === '/.well-known/oauth-authorization-server') {
+        if (req.method === 'OPTIONS') {
+          res.writeHead(200, metadataCorsHeaders);
+          res.end();
+          return;
+        }
+        const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+        if (!publishableKey) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY not configured' }));
+          return;
+        }
+        try {
+          const metadata = await fetchAuthorizationServerMetadata({ publishableKey });
+          res.writeHead(200, { 'Content-Type': 'application/json', ...metadataCorsHeaders });
+          res.end(JSON.stringify(metadata));
+        } catch {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Failed to load Clerk authorization server metadata' }));
+        }
+        return;
+      }
+
       if (reqUrl.pathname !== '/mcp') {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Not found' }));
         return;
       }
 
-      const authResult = await authenticateAgentHeader(req.headers.authorization);
+      const authResult = await this.authenticateRequest(req, reqUrl.toString());
       if (!authResult.ok) {
         await recordDiagnosticEvent({
           requestId,
@@ -232,7 +371,13 @@ export class NeonWorkspaceMcpServer {
           status: authResult.reason,
           durationMs: performance.now() - startedAt,
         }).catch(() => undefined);
-        res.writeHead(401, { 'Content-Type': 'application/json' });
+
+        const metadataUrl = deriveProtectedResourceMetadataUrl(this.getEffectiveResourceUrl());
+        const statusCode = authResult.reason === 'forbidden' ? 403 : 401;
+        res.writeHead(statusCode, {
+          'Content-Type': 'application/json',
+          'WWW-Authenticate': `Bearer resource_metadata="${metadataUrl}", scope="profile"`,
+        });
         res.end(
           JSON.stringify({
             jsonrpc: '2.0',

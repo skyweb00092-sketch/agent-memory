@@ -407,4 +407,37 @@ describe('Clerk OAuth 2.1 MCP Server & Metadata Discovery', () => {
     expect(afterRevokeParsed.isError).toBe(true);
     expect(afterRevokeParsed.data.errorCode).toBe('REVOKED');
   });
+
+  it('serves OAuth discovery and WWW-Authenticate challenge on standalone NeonWorkspaceMcpServer', async () => {
+    const { NeonWorkspaceMcpServer } = await import('@/mcp/server');
+    const srv = new NeonWorkspaceMcpServer({
+      host: '127.0.0.1',
+      port: 0,
+      resourceUrl: RESOURCE_URL,
+    });
+    const mcpUrl = await srv.start();
+    const baseUrl = mcpUrl.replace(/\/mcp$/, '');
+    try {
+      const prmRes = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
+      expect(prmRes.status).toBe(200);
+      const prm = (await prmRes.json()) as {
+        resource: string;
+        authorization_servers: string[];
+      };
+      expect(prm.resource).toBe(RESOURCE_URL);
+      expect(prm.authorization_servers).toEqual([CLERK_ISSUER]);
+
+      const unauthRes = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(unauthRes.status).toBe(401);
+      expect(unauthRes.headers.get('www-authenticate')).toContain(
+        'resource_metadata="https://agent-memory-jade.vercel.app/.well-known/oauth-protected-resource/mcp"'
+      );
+    } finally {
+      await srv.stop();
+    }
+  });
 });
