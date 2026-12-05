@@ -1,3 +1,4 @@
+import { attachDatabasePool } from '@vercel/functions';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema';
@@ -21,6 +22,7 @@ export function getPool(): Pool {
       max: 10,
       idleTimeoutMillis: 20_000,
     });
+    attachDatabasePool(globalForDb.neonPool);
   }
   return globalForDb.neonPool;
 }
