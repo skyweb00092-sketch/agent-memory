@@ -7,7 +7,7 @@ import {
 import { createMcpHandler } from 'mcp-handler';
 import { z } from 'zod';
 import { recordDiagnosticEvent, type DiagnosticStatus } from '@/lib/diagnostics';
-import { mcpAuthOptions } from '@/lib/mcp';
+import { mcpAuthOptions, resolveClerkIssuerUrl } from '@/lib/mcp';
 import {
   checkUpdateStatusForAgent,
   createTaskForUser,
@@ -53,6 +53,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
       ? mergedAuthOptions.resourceUrl
       : mcpAuthOptions.resourceUrl;
 
+  const expectedIssuerUrl = resolveClerkIssuerUrl();
   const logDiag = options?.recordDiagnostic ?? recordDiagnosticEvent;
 
   async function authorizeToolCall(authInfo: Parameters<typeof isClerkAuthInfo>[0]): Promise<
@@ -94,6 +95,20 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
         errorCode: 'INVALID_AUDIENCE',
         message: 'Token audience does not match this MCP resource.',
         diagStatus: 'forbidden',
+      };
+    }
+
+    const verifiedIssuer = (authInfo.extra as { auth?: { iss?: string } })?.auth?.iss;
+    if (
+      expectedIssuerUrl &&
+      typeof verifiedIssuer === 'string' &&
+      verifiedIssuer.replace(/\/$/, '') !== expectedIssuerUrl
+    ) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_ISSUER',
+        message: 'Token issuer does not match expected Clerk authorization server.',
+        diagStatus: 'unauthorized',
       };
     }
 
