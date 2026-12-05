@@ -1,0 +1,385 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import http, { type IncomingMessage } from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import { recordDiagnosticEvent, type DiagnosticStatus } from '../lib/diagnostics';
+import {
+  authenticateAgentHeader,
+  checkUpdateStatusForAgent,
+  retrieveContextForAgent,
+  saveContextUpdateForAgent,
+  WorkspaceForbiddenError,
+  WorkspaceNotFoundError,
+} from '../lib/workspace';
+
+interface McpRequestContext {
+  requestId: string;
+  userId: string;
+  connectionId: string;
+  statusOverride?: DiagnosticStatus;
+}
+
+interface SessionEntry {
+  transport: StreamableHTTPServerTransport;
+  mcpServer: McpServer;
+  connectionId: string;
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function extractSafeOperation(parsedBody: unknown): string {
+  if (!parsedBody || typeof parsedBody !== 'object') return 'mcp:other';
+  const msg = parsedBody as { method?: unknown; params?: { name?: unknown } };
+  if (typeof msg.method !== 'string') return 'mcp:other';
+  if (msg.method === 'tools/call') {
+    const toolName = typeof msg.params?.name === 'string' ? msg.params.name : 'unknown';
+    return `mcp:tools/call:${toolName}`;
+  }
+  return `mcp:${msg.method}`;
+}
+
+export class NeonWorkspaceMcpServer {
+  private readonly als = new AsyncLocalStorage<McpRequestContext>();
+  private readonly sessions = new Map<string, SessionEntry>();
+  private readonly host: string;
+  private readonly port: number;
+  private httpServer?: http.Server;
+  private boundUrl?: string;
+
+  constructor(options?: { host?: string; port?: number }) {
+    this.host = options?.host ?? '127.0.0.1';
+    this.port = options?.port ?? Number(process.env.MCP_PORT ?? 3100);
+  }
+
+  get url(): string {
+    if (!this.boundUrl) throw new Error('MCP server is not running');
+    return this.boundUrl;
+  }
+
+  private createMcpServer(): McpServer {
+    const server = new McpServer({
+      name: 'agent-memory-mcp',
+      version: '0.1.0',
+    });
+
+    server.registerTool(
+      'get_task_context',
+      {
+        title: 'Get Task Context',
+        description:
+          'Retrieve project summary, task context, last confirmed checkpoint, and agent update instructions from Neon Postgres.',
+        inputSchema: {
+          projectId: z.string().optional(),
+          taskId: z.string().optional(),
+          query: z.string().optional(),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await retrieveContextForAgent({
+            userId: ctx.userId,
+            projectId: args.projectId,
+            taskId: args.taskId,
+            query: args.query,
+          });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'save_context_update',
+      {
+        title: 'Save Context Update',
+        description:
+          'Atomically persist a milestone, task update, unfinished work note, or run_finished signal in Neon Postgres with stable updateId deduplication.',
+        inputSchema: {
+          updateId: z.string().min(1),
+          projectId: z.string().min(1),
+          taskId: z.string().optional(),
+          kind: z.enum(['milestone', 'task_update', 'unfinished_work', 'run_finished']),
+          summary: z.string().min(1),
+          details: z.string().optional(),
+          unfinishedNotes: z.string().optional(),
+          suggestedTaskStatus: z.enum(['todo', 'in_progress', 'done', 'blocked']).optional(),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await saveContextUpdateForAgent({
+            userId: ctx.userId,
+            updateId: args.updateId,
+            projectId: args.projectId,
+            taskId: args.taskId,
+            kind: args.kind,
+            summary: args.summary,
+            details: args.details,
+            unfinishedNotes: args.unfinishedNotes,
+            suggestedTaskStatus: args.suggestedTaskStatus,
+          });
+          ctx.statusOverride = result.deduplicated ? 'deduplicated' : 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'check_update_status',
+      {
+        title: 'Check Update Status',
+        description: 'Check whether an updateId was committed in Neon Postgres before retrying an uncertain save.',
+        inputSchema: {
+          updateId: z.string().min(1),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await checkUpdateStatusForAgent({
+            userId: ctx.userId,
+            updateId: args.updateId,
+          });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    return server;
+  }
+
+  private mapError(err: unknown, ctx: McpRequestContext) {
+    if (err instanceof WorkspaceForbiddenError) {
+      return this.toolError('FORBIDDEN', err.message, 'forbidden', ctx);
+    }
+    if (err instanceof WorkspaceNotFoundError) {
+      return this.toolError('NOT_FOUND', err.message, 'not_found', ctx);
+    }
+    return this.toolError('INTERNAL_ERROR', 'Database or server error', 'internal_error', ctx);
+  }
+
+  private toolError(
+    errorCode: string,
+    message: string,
+    diagnosticStatus: DiagnosticStatus,
+    ctx?: McpRequestContext
+  ) {
+    if (ctx) ctx.statusOverride = diagnosticStatus;
+    return {
+      isError: true,
+      content: [{ type: 'text' as const, text: JSON.stringify({ errorCode, message }) }],
+    };
+  }
+
+  async start(): Promise<string> {
+    if (this.httpServer) return this.url;
+
+    this.httpServer = http.createServer(async (req, res) => {
+      const requestId = randomUUID();
+      const startedAt = performance.now();
+      const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? this.host}`);
+
+      if (reqUrl.pathname === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, service: 'agent-memory-mcp' }));
+        return;
+      }
+
+      if (reqUrl.pathname !== '/mcp') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not found' }));
+        return;
+      }
+
+      const authResult = await authenticateAgentHeader(req.headers.authorization);
+      if (!authResult.ok) {
+        await recordDiagnosticEvent({
+          requestId,
+          operation: 'http:rejected',
+          connectionId: authResult.connectionId,
+          status: authResult.reason,
+          durationMs: performance.now() - startedAt,
+        }).catch(() => undefined);
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: {
+              code: -32001,
+              message:
+                authResult.reason === 'revoked'
+                  ? 'Agent connection has been revoked'
+                  : 'Unauthorized agent connection',
+            },
+            id: null,
+          })
+        );
+        return;
+      }
+
+      try {
+        if (req.method === 'POST') {
+          const parsedBody = await readJsonBody(req);
+          const operation = extractSafeOperation(parsedBody);
+          const sessionIdHeader = req.headers['mcp-session-id'];
+          const sessionId = typeof sessionIdHeader === 'string' ? sessionIdHeader : undefined;
+
+          const ctx: McpRequestContext = {
+            requestId,
+            userId: authResult.userId,
+            connectionId: authResult.connectionId,
+          };
+
+          let transport: StreamableHTTPServerTransport;
+          if (sessionId) {
+            const existing = this.sessions.get(sessionId);
+            if (!existing) {
+              res.writeHead(404, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Unknown MCP session' }));
+              return;
+            }
+            if (existing.connectionId !== authResult.connectionId) {
+              res.writeHead(403, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Session does not match connection' }));
+              return;
+            }
+            transport = existing.transport;
+          } else {
+            const mcpServer = this.createMcpServer();
+            const newTransport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: () => randomUUID(),
+              enableJsonResponse: true,
+              onsessioninitialized: (sid) => {
+                this.sessions.set(sid, {
+                  transport: newTransport,
+                  mcpServer,
+                  connectionId: authResult.connectionId,
+                });
+              },
+              onsessionclosed: (sid) => {
+                this.sessions.delete(sid);
+              },
+            });
+            await mcpServer.connect(newTransport);
+            transport = newTransport;
+          }
+
+          await this.als.run(ctx, async () => {
+            await transport.handleRequest(req, res, parsedBody);
+          });
+
+          await recordDiagnosticEvent({
+            requestId,
+            operation,
+            connectionId: authResult.connectionId,
+            status: ctx.statusOverride ?? (res.statusCode >= 400 ? 'invalid_request' : 'ok'),
+            durationMs: performance.now() - startedAt,
+          }).catch(() => undefined);
+          return;
+        }
+
+        if (req.method === 'GET' || req.method === 'DELETE') {
+          const sessionIdHeader = req.headers['mcp-session-id'];
+          const sessionId = typeof sessionIdHeader === 'string' ? sessionIdHeader : undefined;
+          const existing = sessionId ? this.sessions.get(sessionId) : undefined;
+          if (!existing || existing.connectionId !== authResult.connectionId) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unknown MCP session' }));
+            return;
+          }
+          await existing.transport.handleRequest(req, res);
+          return;
+        }
+
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method not allowed' }));
+      } catch {
+        await recordDiagnosticEvent({
+          requestId,
+          operation: 'mcp:other',
+          connectionId: authResult.connectionId,
+          status: 'internal_error',
+          durationMs: performance.now() - startedAt,
+        }).catch(() => undefined);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Internal server error' }));
+        }
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      this.httpServer!.once('error', reject);
+      this.httpServer!.listen(this.port, this.host, () => {
+        const addr = this.httpServer!.address();
+        if (addr && typeof addr === 'object') {
+          this.boundUrl = `http://${this.host}:${addr.port}/mcp`;
+        }
+        resolve();
+      });
+    });
+
+    return this.url;
+  }
+
+  async stop(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      await session.transport.close().catch(() => undefined);
+      await session.mcpServer.close().catch(() => undefined);
+    }
+    this.sessions.clear();
+    if (this.httpServer) {
+      const server = this.httpServer;
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+        server.closeAllConnections?.();
+      });
+      this.httpServer = undefined;
+      this.boundUrl = undefined;
+    }
+  }
+}
+
+const isEntrypoint =
+  typeof process !== 'undefined' &&
+  process.argv[1] &&
+  (process.argv[1].endsWith('mcp/server.ts') || process.argv[1].endsWith('mcp/server.js'));
+
+if (isEntrypoint) {
+  const srv = new NeonWorkspaceMcpServer();
+  srv.start().then((url) => {
+    console.log(`Agent Memory MCP Server listening at ${url}`);
+  });
+}

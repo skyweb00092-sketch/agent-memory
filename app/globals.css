@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+:root {
+  --surface: #f1f1f1;
+  --surface-dim: #e2e2e2;
+  --surface-bright: #ffffff;
+  --surface-container-low: #f7f7f7;
+  --surface-container-high: #e6e6e6;
+  --surface-container-highest: #dadada;
+  --on-surface: #000000;
+  --on-surface-variant: #111111;
+  --outline: #b3b3b3;
+  --outline-variant: #d6d6d6;
+  --primary: #b154f9;
+  --on-primary: #111111;
+  --primary-container: #8d31d3;
+  --on-primary-container: #ffffff;
+  --secondary: #2e2e2e;
+  --tertiary: #635bff;
+  --tertiary-container: #99e1f4;
+  --on-tertiary-container: #03363d;
+  --error: #f22f46;
+  --error-container: #ffdad6;
+  --on-error-container: #410002;
+  --gradient-krepling: linear-gradient(90deg, #8300e9, #b154f9);
+}
+
+@theme inline {
+  --color-background: var(--surface);
+  --color-foreground: var(--on-surface);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html,
+body {
+  background: var(--surface);
+  color: var(--on-surface);
+  font-family: "PP Radio Grotesk", var(--font-geist-sans), -apple-system, BlinkMacSystemFont, sans-serif;
+  font-weight: 400;
+  -webkit-font-smoothing: antialiased;
+}
