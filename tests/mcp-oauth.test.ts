@@ -279,17 +279,49 @@ describe('Clerk OAuth 2.1 MCP Server & Metadata Discovery', () => {
       authOptions: {
         resourceUrl: RESOURCE_URL,
         requiredScopes: ['profile'],
+        discoverable: false,
         clerkClient: createTestClerkClient(tokens) as never,
       },
       recordDiagnostic: async () => undefined,
     });
 
-    // 1. Missing token
+    // 0. Unauthenticated GET and MCP handshake/list requests must return 401 with scope guidance
+    const unauthGetRes = await handlers.GET(new Request(RESOURCE_URL, { method: 'GET' }));
+    expect(unauthGetRes.status).toBe(401);
+    expect(unauthGetRes.headers.get('www-authenticate')).toContain(
+      'resource_metadata="https://agent-memory-jade.vercel.app/.well-known/oauth-protected-resource/mcp"'
+    );
+    expect(unauthGetRes.headers.get('www-authenticate')).toContain('scope="profile"');
+
+    const unauthInitRes = await handlers.POST(
+      new Request(RESOURCE_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'init-1',
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'test-client', version: '1.0.0' },
+          },
+        }),
+      })
+    );
+    expect(unauthInitRes.status).toBe(401);
+    expect(unauthInitRes.headers.get('www-authenticate')).toContain('scope="profile"');
+
+    // 1. Missing token on tools/call
     const missingRes = await handlers.POST(makeMcpCallRequest('get_task_context', {}));
     expect(missingRes.status).toBe(401);
     expect(missingRes.headers.get('www-authenticate')).toContain(
       'resource_metadata="https://agent-memory-jade.vercel.app/.well-known/oauth-protected-resource/mcp"'
     );
+    expect(missingRes.headers.get('www-authenticate')).toContain('scope="profile"');
 
     // 2. Forged unverified JWT (must never be trusted)
     const forgedRes = await handlers.POST(makeMcpCallRequest('get_task_context', {}, forgedJwt));

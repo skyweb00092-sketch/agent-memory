@@ -48,4 +48,5 @@ export function resolveClerkIssuerUrl(publishableKey = process.env.NEXT_PUBLIC_C
 export const mcpAuthOptions = {
   resourceUrl: resolveMcpResourceUrl(),
   requiredScopes: ['profile'],
+  discoverable: false,
 } satisfies McpAuthOptions;
