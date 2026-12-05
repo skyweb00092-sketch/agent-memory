@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server';
 import { NextResponse } from 'next/server';
 import {
+  approveTaskForUser,
   createTaskForUser,
   getWorkspaceSnapshot,
   updateTaskStatusForUser,
@@ -45,9 +46,20 @@ export async function PATCH(req: Request) {
   if (!userId) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
-  const body = (await req.json()) as { taskId?: string; status?: TaskStatus };
-  if (!body.taskId || !body.status) {
-    return NextResponse.json({ error: 'taskId and status are required' }, { status: 400 });
+  const body = (await req.json()) as {
+    taskId?: string;
+    status?: TaskStatus;
+    approve?: boolean;
+  };
+  if (!body.taskId) {
+    return NextResponse.json({ error: 'taskId is required' }, { status: 400 });
+  }
+  if (body.approve) {
+    const approved = await approveTaskForUser(userId, body.taskId);
+    return NextResponse.json(approved);
+  }
+  if (!body.status) {
+    return NextResponse.json({ error: 'status or approve is required' }, { status: 400 });
   }
   const updated = await updateTaskStatusForUser(userId, body.taskId, body.status);
   return NextResponse.json(updated);

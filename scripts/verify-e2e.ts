@@ -44,6 +44,40 @@ async function main() {
       throw new Error('Neon Postgres health check failed');
     }
 
+    console.log('2b. Verifying hosted /mcp OAuth challenge & discovery metadata...');
+    const prmRes = await fetch(`${nextUrl}/.well-known/oauth-protected-resource/mcp`);
+    if (!prmRes.ok) {
+      throw new Error(`GET /.well-known/oauth-protected-resource/mcp returned ${prmRes.status}`);
+    }
+    const prmJson = (await prmRes.json()) as {
+      resource?: string;
+      authorization_servers?: string[];
+    };
+    console.log('   Protected resource metadata:', JSON.stringify(prmJson));
+
+    const asmRes = await fetch(`${nextUrl}/.well-known/oauth-authorization-server`);
+    if (!asmRes.ok) {
+      throw new Error(`GET /.well-known/oauth-authorization-server returned ${asmRes.status}`);
+    }
+    const asmJson = (await asmRes.json()) as { issuer?: string };
+    console.log('   Auth server metadata issuer:', asmJson.issuer);
+
+    const mcpChallengeRes = await fetch(`${nextUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'get_task_context', arguments: {} },
+      }),
+    });
+    if (mcpChallengeRes.status !== 401) {
+      throw new Error(`Expected 401 OAuth challenge from unauthenticated /mcp, got ${mcpChallengeRes.status}`);
+    }
+    const wwwAuth = mcpChallengeRes.headers.get('www-authenticate') ?? '';
+    console.log('   Unauthenticated POST /mcp -> HTTP 401, WWW-Authenticate:', wwwAuth);
+
     console.log('3. Verifying live Neon Postgres + MCP server end-to-end...');
     const mcpUrl = await mcpServer.start();
     const project = await ensureDefaultWorkspaceForUser(testUserId);

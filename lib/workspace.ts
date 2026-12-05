@@ -63,6 +63,18 @@ export async function ensureDefaultWorkspaceForUser(userId: string) {
       return again[0];
     }
 
+    const now = new Date();
+    const initialUpdateId = `upd-init-${projectId}`;
+    const initialCheckpoint: ConfirmedCheckpointData = {
+      checkpointId: 'CHK-01',
+      sequence: 1,
+      updateId: initialUpdateId,
+      kind: 'milestone',
+      summary:
+        'Deployed Agent Memory (Krepling UI + Neon Postgres + Clerk Auth + OAuth /mcp endpoint) to Vercel.',
+      confirmedAt: now.toISOString(),
+    };
+
     const [createdProject] = await tx
       .insert(projects)
       .values({
@@ -70,23 +82,24 @@ export async function ensureDefaultWorkspaceForUser(userId: string) {
         userId,
         name: 'Agent Memory Core',
         summary:
-          'Shared MCP memory layer and Linear-inspired task workspace backed by Neon Postgres and Clerk auth.',
-        lastConfirmedCheckpoint: null,
-        nextCheckpointSeq: 1,
+          'Shared MCP memory layer and task workspace backed by Neon Postgres, Clerk OAuth 2.1, and Krepling-styled Next.js UI.',
+        lastConfirmedCheckpoint: initialCheckpoint,
+        nextCheckpointSeq: 2,
       })
       .returning();
 
+    const task1Id = `task-${randomUUID().slice(0, 8)}`;
     await tx.insert(tasks).values([
       {
-        id: `task-${randomUUID().slice(0, 8)}`,
+        id: task1Id,
         projectId,
         userId,
         identifier: 'MEM-1',
-        title: 'Verify reliable MCP checkpoint persistence and duplicate protection',
-        status: 'in_progress',
+        title: 'Provision Neon Postgres schema and pooled runtime connection',
+        status: 'done',
         priority: 'high',
         contextNotes: [
-          'Uses UNIQUE(user_id, update_id) in Neon Postgres with atomic checkpoint sequencing.',
+          'Provisioned Neon production branch with projects, tasks, context_updates (UNIQUE(user_id, update_id)), agent_connections, and diagnostic_logs.',
         ],
         unfinishedNotes: [],
         approvalStatus: 'user_approved',
@@ -96,11 +109,11 @@ export async function ensureDefaultWorkspaceForUser(userId: string) {
         projectId,
         userId,
         identifier: 'MEM-2',
-        title: 'Connect coding agent over Clerk OAuth 2.1 without copyable API keys',
-        status: 'todo',
-        priority: 'medium',
+        title: 'Deploy Krepling-styled Next.js UI + Clerk Auth to Vercel',
+        status: 'done',
+        priority: 'high',
         contextNotes: [
-          'Each agent connection is independently revocable from Connected Agents.',
+          'Live on Vercel with Clerk proxy.ts middleware and @vercel/functions pool attachment.',
         ],
         unfinishedNotes: [],
         approvalStatus: 'user_approved',
@@ -110,14 +123,47 @@ export async function ensureDefaultWorkspaceForUser(userId: string) {
         projectId,
         userId,
         identifier: 'MEM-3',
-        title: 'Provision Neon Postgres schema and pooled runtime connection',
-        status: 'done',
+        title: 'Verify external MCP client connection via Clerk OAuth 2.1 (/mcp)',
+        status: 'in_progress',
+        priority: 'high',
+        contextNotes: [
+          'Hosted /mcp endpoint + RFC 9728 / RFC 8414 discovery routes are deployed.',
+        ],
+        unfinishedNotes: [
+          'Add https://agent-memory-jade.vercel.app/mcp in Clerk Dashboard -> Agents -> MCP servers, then test from a fresh chat.',
+        ],
+        approvalStatus: 'user_approved',
+      },
+      {
+        id: `task-${randomUUID().slice(0, 8)}`,
+        projectId,
+        userId,
+        identifier: 'MEM-4',
+        title: 'Add Neon pgvector semantic retrieval and automatic project routing',
+        status: 'todo',
         priority: 'medium',
-        contextNotes: ['Provisioned on Neon production branch via drizzle-kit.'],
+        contextNotes: [
+          'Next MVP phase: embeddings + LLM classification for brief routing, categories, conflict review, and 7-day temporary data retention.',
+        ],
         unfinishedNotes: [],
         approvalStatus: 'user_approved',
       },
     ]);
+
+    await tx.insert(contextUpdates).values({
+      updateId: initialUpdateId,
+      userId,
+      projectId,
+      taskId: task1Id,
+      kind: 'milestone',
+      summary: initialCheckpoint.summary,
+      details:
+        'Verified Neon health check, Clerk auth enforcement, Krepling UI, and atomic checkpoint ledger.',
+      outcome: 'committed',
+      checkpointId: 'CHK-01',
+      sequence: 1,
+      savedAt: now,
+    });
 
     return createdProject;
   });
@@ -184,7 +230,13 @@ export async function getWorkspaceSnapshot(userId: string) {
 
 export async function createTaskForUser(
   userId: string,
-  input: { projectId: string; title: string; priority?: TaskPriority; initialNote?: string }
+  input: {
+    projectId: string;
+    title: string;
+    priority?: TaskPriority;
+    initialNote?: string;
+    approvalStatus?: 'user_approved' | 'pending_approval';
+  }
 ) {
   return db.transaction(async (tx) => {
     const [proj] = await tx
@@ -215,12 +267,59 @@ export async function createTaskForUser(
         priority: input.priority ?? 'medium',
         contextNotes: input.initialNote?.trim() ? [input.initialNote.trim()] : [],
         unfinishedNotes: [],
-        approvalStatus: 'user_approved',
+        approvalStatus: input.approvalStatus ?? 'user_approved',
       })
       .returning();
 
     return created;
   });
+}
+
+export async function approveTaskForUser(userId: string, taskId: string) {
+  const [updated] = await db
+    .update(tasks)
+    .set({ approvalStatus: 'user_approved', updatedAt: new Date() })
+    .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId)))
+    .returning();
+
+  if (!updated) {
+    throw new WorkspaceNotFoundError('Task not found');
+  }
+  return updated;
+}
+
+export async function ensureOAuthConnectionActive(userId: string, clientId: string) {
+  await ensureDefaultWorkspaceForUser(userId);
+  const stableId = `conn-${hashToken(`${userId}:${clientId}`).slice(0, 10)}`;
+
+  const [existing] = await db
+    .select()
+    .from(agentConnections)
+    .where(eq(agentConnections.connectionId, stableId))
+    .limit(1);
+
+  if (existing) {
+    return {
+      connectionId: existing.connectionId,
+      allowed: existing.status === 'active',
+    };
+  }
+
+  await db
+    .insert(agentConnections)
+    .values({
+      connectionId: stableId,
+      userId,
+      agentName: `MCP OAuth (${clientId.slice(0, 16)})`,
+      tokenHash: 'clerk-oauth-verified',
+      status: 'active',
+    })
+    .onConflictDoNothing();
+
+  return {
+    connectionId: stableId,
+    allowed: true,
+  };
 }
 
 export async function updateTaskStatusForUser(

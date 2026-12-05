@@ -112,7 +112,7 @@ export default function HomePage() {
                 <SignUpButton mode="modal">
                   <button
                     type="button"
-                    className="inline-flex h-12 items-center rounded-[14px] bg-[#b154f9] px-5 text-[16px] tracking-[0.01em] text-[#111111] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#8d31d3] hover:text-[#ffffff]"
+                    className="inline-flex h-12 items-center rounded-[14px] bg-[#b154f9] px-5 text-[16px] tracking-[0.01em] text-[#ffffff] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#8d31d3]"
                   >
                     Get started
                   </button>

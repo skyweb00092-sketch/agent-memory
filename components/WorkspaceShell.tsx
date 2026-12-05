@@ -205,6 +205,23 @@ export function WorkspaceShell({ initialData }: { initialData: WorkspacePayload 
     await refreshWorkspace();
   }
 
+  async function handleApproveTask(taskId: string) {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/workspace', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId, approve: true }),
+      });
+      if (res.ok) {
+        setStatusMessage('Approved agent-suggested task.');
+        await refreshWorkspace();
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleRevokeConnection(connectionId: string) {
     setBusy(true);
     setStatusMessage(null);
@@ -225,6 +242,10 @@ export function WorkspaceShell({ initialData }: { initialData: WorkspacePayload 
 
   const activeConnections = data.connections.filter((c) => c.status === 'active').length;
   const lastChk = data.activeProject.lastConfirmedCheckpoint;
+  const mcpEndpointUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/mcp`
+      : 'https://agent-memory-jade.vercel.app/mcp';
 
   return (
     <div className="min-h-screen w-full bg-[#f1f1f1] text-[#000000]">
@@ -252,7 +273,7 @@ export function WorkspaceShell({ initialData }: { initialData: WorkspacePayload 
               setTab('tasks');
               setComposerOpen((v) => !v);
             }}
-            className="inline-flex h-12 items-center gap-[8px] rounded-[14px] bg-[#b154f9] px-4 text-[16px] tracking-[0.01em] text-[#111111] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#8d31d3] hover:text-white"
+            className="inline-flex h-12 items-center gap-[8px] rounded-[14px] bg-[#b154f9] px-4 text-[16px] tracking-[0.01em] text-[#ffffff] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#8d31d3]"
           >
             <Plus className="h-4 w-4" />
             New task
@@ -430,6 +451,11 @@ export function WorkspaceShell({ initialData }: { initialData: WorkspacePayload 
                       <span className="min-w-0 flex-1 truncate text-[16px] leading-[20.8px] tracking-[0.02em]">
                         {task.title}
                       </span>
+                      {task.approvalStatus === 'pending_approval' && (
+                        <span className="rounded-full bg-[#f0ddff] px-2.5 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] text-[#2a0050]">
+                          pending
+                        </span>
+                      )}
                       <span className="rounded-full bg-[#e1e1e1] px-2.5 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] text-[#171717]">
                         {task.status}
                       </span>
@@ -465,6 +491,22 @@ export function WorkspaceShell({ initialData }: { initialData: WorkspacePayload 
                   <h2 className="text-[20px] leading-[26px] text-[#000000]">
                     {selectedTask.title}
                   </h2>
+
+                  {selectedTask.approvalStatus === 'pending_approval' && (
+                    <div className="flex items-center justify-between gap-[12px] rounded-[11px] bg-[#f0ddff] p-[12px]">
+                      <span className="text-[12px] leading-[15.6px] tracking-[0.01em] text-[#2a0050]">
+                        Suggested by an agent (awaiting approval)
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApproveTask(selectedTask.id)}
+                        className="rounded-[14px] bg-[#b154f9] px-3 py-1.5 text-[12px] text-[#ffffff] hover:bg-[#8d31d3]"
+                      >
+                        Approve
+                      </button>
+                    </div>
+                  )}
 
                   <div className="flex flex-col gap-[8px]">
                     <div className="text-[12px] leading-[15.6px] tracking-[0.01em] text-[#555555]">
@@ -581,57 +623,84 @@ export function WorkspaceShell({ initialData }: { initialData: WorkspacePayload 
 
         {/* Connected Agents View */}
         {tab === 'connections' && (
-          <section className="rounded-[14px] bg-[#ffffff] p-[24px] flex flex-col gap-[16px]">
-            <p className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#555555]">
-              Agents connect directly without copyable keys. Disconnecting stops future MCP access
-              immediately without retracting context already delivered.
-            </p>
-            {data.connections.map((conn) => (
-              <div
-                key={conn.connectionId}
-                className="flex flex-wrap items-center justify-between gap-[16px] rounded-[11px] bg-[#f7f7f7] p-[16px]"
-              >
-                <div className="flex items-center gap-[12px]">
-                  <Terminal className="h-4 w-4 text-[#111111]" />
-                  <div>
-                    <div className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#000000]">
-                      {conn.agentName}
-                    </div>
-                    <div className="font-mono text-[12px] leading-[15.6px] tracking-[0.01em] text-[#555555]">
-                      {conn.connectionId} · {new Date(conn.createdAt).toLocaleString()}
+          <div className="flex flex-col gap-[30px]">
+            <section className="rounded-[14px] bg-[#ffffff] p-[24px] flex flex-col gap-[12px]">
+              <div className="text-[20px] leading-[26px] text-[#000000]">
+                Connect via MCP (Clerk OAuth 2.1)
+              </div>
+              <p className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#555555]">
+                Add this endpoint to your coding agent. Authentication happens directly through
+                Clerk OAuth—no API key copying required.
+              </p>
+              <div className="flex flex-wrap items-center justify-between gap-[12px] rounded-[11px] bg-[#f7f7f7] p-[12px]">
+                <code className="font-mono text-[14px] text-[#000000] break-all">
+                  {mcpEndpointUrl}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(mcpEndpointUrl);
+                    setStatusMessage(`Copied ${mcpEndpointUrl}`);
+                  }}
+                  className="inline-flex h-10 items-center rounded-[14px] border border-[#b154f9] bg-transparent px-4 text-[14px] text-[#000000] hover:bg-[#b154f9]/10"
+                >
+                  Copy MCP URL
+                </button>
+              </div>
+            </section>
+
+            <section className="rounded-[14px] bg-[#ffffff] p-[24px] flex flex-col gap-[16px]">
+              <p className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#555555]">
+                Agents connect directly without copyable keys. Disconnecting stops future MCP access
+                immediately without retracting context already delivered.
+              </p>
+              {data.connections.map((conn) => (
+                <div
+                  key={conn.connectionId}
+                  className="flex flex-wrap items-center justify-between gap-[16px] rounded-[11px] bg-[#f7f7f7] p-[16px]"
+                >
+                  <div className="flex items-center gap-[12px]">
+                    <Terminal className="h-4 w-4 text-[#111111]" />
+                    <div>
+                      <div className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#000000]">
+                        {conn.agentName}
+                      </div>
+                      <div className="font-mono text-[12px] leading-[15.6px] tracking-[0.01em] text-[#555555]">
+                        {conn.connectionId} · {new Date(conn.createdAt).toLocaleString()}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-[12px]">
-                  <span
-                    className={`rounded-full px-3 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] ${
-                      conn.status === 'active'
-                        ? 'bg-[#99e1f4] text-[#03363d]'
-                        : 'bg-[#e1e1e1] text-[#2e2e2e]'
-                    }`}
-                  >
-                    {conn.status}
-                  </span>
-                  {conn.status === 'active' && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleRevokeConnection(conn.connectionId)}
-                      className="inline-flex h-10 items-center gap-[8px] rounded-[14px] border border-[#b154f9] bg-transparent px-4 text-[14px] text-[#000000] transition-colors duration-300 hover:bg-[#b154f9]/10 disabled:opacity-50"
+                  <div className="flex items-center gap-[12px]">
+                    <span
+                      className={`rounded-full px-3 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] ${
+                        conn.status === 'active'
+                          ? 'bg-[#99e1f4] text-[#03363d]'
+                          : 'bg-[#e1e1e1] text-[#2e2e2e]'
+                      }`}
                     >
-                      <Unplug className="h-4 w-4" />
-                      Disconnect
-                    </button>
-                  )}
+                      {conn.status}
+                    </span>
+                    {conn.status === 'active' && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRevokeConnection(conn.connectionId)}
+                        className="inline-flex h-10 items-center gap-[8px] rounded-[14px] border border-[#b154f9] bg-transparent px-4 text-[14px] text-[#000000] transition-colors duration-300 hover:bg-[#b154f9]/10 disabled:opacity-50"
+                      >
+                        <Unplug className="h-4 w-4" />
+                        Disconnect
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
-            {data.connections.length === 0 && (
-              <p className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#555555]">
-                No connected agents registered for this account yet.
-              </p>
-            )}
-          </section>
+              ))}
+              {data.connections.length === 0 && (
+                <p className="text-[16px] leading-[20.8px] tracking-[0.02em] text-[#555555]">
+                  No connected agents registered for this account yet.
+                </p>
+              )}
+            </section>
+          </div>
         )}
 
         {/* Privacy-Safe Diagnostics View */}

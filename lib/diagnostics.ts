@@ -21,6 +21,7 @@ const ALLOWED_OPERATIONS = new Set<string>([
   'mcp:tools/call:get_task_context',
   'mcp:tools/call:save_context_update',
   'mcp:tools/call:check_update_status',
+  'mcp:tools/call:suggest_task',
   'mcp:tools/call:unknown',
   'mcp:ping',
   'mcp:other',
