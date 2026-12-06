@@ -18,6 +18,14 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+function previewHeaders(extra?: Record<string, string>): Record<string, string> {
+  const bypass = process.env.VERCEL_PROTECTION_BYPASS_SECRET;
+  return {
+    ...(bypass ? { 'x-vercel-protection-bypass': bypass } : {}),
+    ...extra,
+  };
+}
+
 function base64url(buf: Buffer): string {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
@@ -82,7 +90,7 @@ async function getRealClerkOAuthToken(
   mcpUrl: string
 ): Promise<{ accessToken: string; clientId: string; oauthAppId: string }> {
   const prmUrl = mcpUrl.replace(/\/mcp$/, '/.well-known/oauth-protected-resource/mcp');
-  const prmRes = await fetch(prmUrl);
+  const prmRes = await fetch(prmUrl, { headers: previewHeaders() });
   if (!prmRes.ok) throw new Error(`PRM fetch failed (${prmRes.status}) at ${prmUrl}`);
   const prm = (await prmRes.json()) as { resource: string; authorization_servers: string[] };
   if (prm.resource !== mcpUrl) {
@@ -228,6 +236,7 @@ async function verifyDashboardInBrowser(
   const loginUrl = new URL(signInToken.url);
   loginUrl.searchParams.set('redirect_url', `${previewUrl}/`);
 
+  const bypassSecret = process.env.VERCEL_PROTECTION_BYPASS_SECRET ?? '';
   const tmpPy = path.join(os.tmpdir(), `dash-check-${randomUUID().slice(0, 8)}.py`);
   fs.writeFileSync(
     tmpPy,
@@ -237,6 +246,14 @@ payload = json.loads(sys.argv[1])
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True)
     ctx = b.new_context()
+    if payload.get("bypass"):
+        ctx.request.get(
+            payload["preview_url"] + "/api/health",
+            headers={
+                "x-vercel-protection-bypass": payload["bypass"],
+                "x-vercel-set-bypass-cookie": "true",
+            },
+        )
     page = ctx.new_page()
     page.goto(payload["login_url"], wait_until="domcontentloaded", timeout=30000)
     page.wait_for_timeout(2000)
@@ -271,6 +288,7 @@ with sync_playwright() as p:
           login_url: loginUrl.toString(),
           preview_url: previewUrl,
           mode,
+          bypass: bypassSecret,
         }),
       ],
       { encoding: 'utf8', timeout: 60_000 }
@@ -362,7 +380,7 @@ async function main() {
     console.log(`=== E2E Verification Against Preview: ${previewUrl} ===`);
 
     // Check health + Neon branch
-    const healthRes = await fetch(`${previewUrl}/api/health`);
+    const healthRes = await fetch(`${previewUrl}/api/health`, { headers: previewHeaders() });
     if (!healthRes.ok) throw new Error(`/api/health returned ${healthRes.status}`);
     const health = (await healthRes.json()) as {
       ok: boolean;
@@ -374,7 +392,10 @@ async function main() {
     }
 
     // Check 4a: Unauthenticated /api/capture returns 401
-    const unauthCap = await fetch(`${previewUrl}/api/capture`, { method: 'POST' });
+    const unauthCap = await fetch(`${previewUrl}/api/capture`, {
+      method: 'POST',
+      headers: previewHeaders(),
+    });
     console.log('2. Unauthenticated POST /api/capture status:', unauthCap.status);
     if (unauthCap.status !== 401) {
       throw new Error(`Expected 401 from unauthenticated POST /api/capture, got ${unauthCap.status}`);
@@ -638,7 +659,7 @@ async function main() {
     oauthAppId = oauth.oauthAppId;
 
     const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
-      requestInit: { headers: { Authorization: `Bearer ${oauth.accessToken}` } },
+      requestInit: { headers: previewHeaders({ Authorization: `Bearer ${oauth.accessToken}` }) },
     });
     const mcpClient = new Client({ name: 'preview-e2e-mcp', version: '1.0.0' });
     await mcpClient.connect(transport);
@@ -683,10 +704,10 @@ async function main() {
         Array.from({ length: 10 }, () =>
           fetch(`${previewUrl}/api/capture`, {
             method: 'POST',
-            headers: {
+            headers: previewHeaders({
               'Content-Type': 'application/json',
               Authorization: `Bearer ${rateToken}`,
-            },
+            }),
             body: JSON.stringify({
               source: 'git',
               sessionId: 'rate-probe',

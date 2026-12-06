@@ -27,6 +27,7 @@ async function postCaptureBatch(
   const url = `${config.serverUrl.replace(/\/+$/, '')}/api/capture`;
   const body = batches.length === 1 ? JSON.stringify(batches[0]) : JSON.stringify({ batches });
 
+  const bypassSecret = process.env.VERCEL_PROTECTION_BYPASS_SECRET;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -35,6 +36,7 @@ async function postCaptureBatch(
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.token}`,
+        ...(bypassSecret ? { 'x-vercel-protection-bypass': bypassSecret } : {}),
       },
       body,
       signal: controller.signal,
