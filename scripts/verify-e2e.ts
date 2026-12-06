@@ -213,6 +213,112 @@ with sync_playwright() as p:
   }
 }
 
+async function verifyDashboardInBrowser(
+  clerkSecretKey: string,
+  clerkUserId: string,
+  previewUrl: string,
+  mode: 'empty' | 'populated',
+  expectedNewestFirst?: [string, string]
+) {
+  const signInToken = (await clerkApi(clerkSecretKey, '/sign_in_tokens', 'POST', {
+    user_id: clerkUserId,
+    expires_in_seconds: 300,
+  })) as { url: string };
+
+  const loginUrl = new URL(signInToken.url);
+  loginUrl.searchParams.set('redirect_url', `${previewUrl}/`);
+
+  const tmpPy = path.join(os.tmpdir(), `dash-check-${randomUUID().slice(0, 8)}.py`);
+  fs.writeFileSync(
+    tmpPy,
+    `import sys, json
+from playwright.sync_api import sync_playwright
+payload = json.loads(sys.argv[1])
+with sync_playwright() as p:
+    b = p.chromium.launch(headless=True)
+    ctx = b.new_context()
+    page = ctx.new_page()
+    page.goto(payload["login_url"], wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_timeout(2000)
+    if not page.url.startswith(payload["preview_url"]):
+        page.goto(payload["preview_url"] + "/", wait_until="domcontentloaded", timeout=30000)
+    target_text = "Set up automatic capture on your laptop" if payload["mode"] == "empty" else "View "
+    page.get_by_text(target_text).first.wait_for(timeout=25000)
+    body_overview = page.locator("body").inner_text()
+    headings = [h.inner_text().strip() for h in page.locator("main h2").all()]
+    timeline_text = ""
+    if payload["mode"] == "populated":
+        page.locator("main h2", has_text="repo-alpha").first.click()
+        page.get_by_text("Captures timeline").first.wait_for(timeout=10000)
+        timeline_text = page.locator("body").inner_text()
+    print(json.dumps({
+        "url": page.url,
+        "headings": headings,
+        "body_overview": body_overview,
+        "timeline_text": timeline_text,
+    }))
+    b.close()
+`
+  );
+
+  try {
+    const pythonBin = fs.existsSync('/opt/pyenv/shims/python') ? '/opt/pyenv/shims/python' : 'python3';
+    const { stdout } = await execFileAsync(
+      pythonBin,
+      [
+        tmpPy,
+        JSON.stringify({
+          login_url: loginUrl.toString(),
+          preview_url: previewUrl,
+          mode,
+        }),
+      ],
+      { encoding: 'utf8', timeout: 60_000 }
+    );
+    const out = JSON.parse(stdout.trim()) as {
+      url: string;
+      headings: string[];
+      body_overview: string;
+      timeline_text: string;
+    };
+
+    if (mode === 'empty') {
+      if (!out.body_overview.includes('Set up automatic capture on your laptop')) {
+        throw new Error('Browser empty state did not show collector setup instructions');
+      }
+      if (out.body_overview.includes('Agent Memory Core')) {
+        throw new Error('Browser empty state unexpectedly showed hard-coded sample project!');
+      }
+      return out;
+    }
+
+    if (expectedNewestFirst) {
+      const [firstExpected, secondExpected] = expectedNewestFirst;
+      const idx1 = out.headings.findIndex((h) => h.includes(firstExpected));
+      const idx2 = out.headings.findIndex((h) => h.includes(secondExpected));
+      if (idx1 === -1 || idx2 === -1 || idx1 > idx2) {
+        throw new Error(
+          `Expected project cards ordered newest first (${firstExpected} before ${secondExpected}), got headings=${JSON.stringify(out.headings)}`
+        );
+      }
+    }
+    if (!out.timeline_text.includes('Where you stopped') || !out.timeline_text.includes('src/auth.ts')) {
+      throw new Error('Clicking project card did not open captures timeline with Where you stopped and src/auth.ts');
+    }
+    if (
+      out.body_overview.includes('sk-') ||
+      out.body_overview.includes('ghp_') ||
+      out.timeline_text.includes('sk-') ||
+      out.timeline_text.includes('ghp_')
+    ) {
+      throw new Error('Secret literal sk- or ghp_ rendered on browser dashboard UI!');
+    }
+    return out;
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+}
+
 async function main() {
   const previewUrl = (process.env.PREVIEW_URL ?? process.env.NEXT_APP_URL ?? '').replace(/\/+$/, '');
   if (!previewUrl) {
@@ -285,12 +391,13 @@ async function main() {
     clerkUserId = createdUser.id;
     console.log('3. Created temporary Clerk user:', clerkUserId);
 
-    // Check 7a: Empty state for new user (no sample project)
+    // Check 7a: Empty state for new user (no sample project) in DB and real browser
     const initialSnap = await getWorkspaceSnapshot(clerkUserId);
     if (initialSnap.projects.length !== 0) {
       throw new Error(`Expected 0 projects for new user, got ${initialSnap.projects.length}`);
     }
-    console.log('4. New user empty state verified: projects = 0 (no sample project)');
+    await verifyDashboardInBrowser(clerkSecretKey, clerkUserId, previewUrl, 'empty');
+    console.log('4. New user empty state verified (DB + live Preview browser): projects = 0, no Agent Memory Core');
 
     const { connection: collectorConn, internalSessionToken: collectorToken } =
       await authorizeAgentConnection(clerkUserId, 'e2e-collector');
@@ -509,12 +616,20 @@ async function main() {
     }
     console.log('    20 edits collapsed to 1 row:', alphaEdits[0].content);
 
-    // Check 7c: zero secret literals in snapshot JSON
+    // Check 7b & 7c: zero secret literals + live Preview browser dashboard shows 2 cards newest first + timeline
     const serializedSnap = JSON.stringify(snap);
     if (serializedSnap.includes('sk-') || serializedSnap.includes('ghp_')) {
       throw new Error('SECRET LEAK DETECTED in workspace snapshot!');
     }
-    console.log('12. Secret scan passed: zero sk- or ghp_ strings in workspace/timeline.');
+    const dashPop = await verifyDashboardInBrowser(clerkSecretKey, clerkUserId, previewUrl, 'populated', [
+      'repo-beta',
+      'repo-alpha',
+    ]);
+    console.log(
+      '12. Browser dashboard & secret scan passed: cards =',
+      dashPop.headings,
+      '| zero sk- or ghp_'
+    );
 
     // Check 6a-c: Real MCP Client via Clerk OAuth against PREVIEW /mcp
     const mcpUrl = `${previewUrl}/mcp`;

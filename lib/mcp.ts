@@ -47,12 +47,10 @@ export function resolveClerkIssuerUrl(publishableKey = process.env.NEXT_PUBLIC_C
 
 export function resolveMcpResourceUrls(): string | string[] {
   if (process.env.VERCEL_ENV === 'preview') {
-    const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL;
-    const prodUrl = prodHost ? `https://${prodHost}/mcp` : undefined;
     const urls = new Set<string>();
 
-    if (process.env.MCP_RESOURCE_URL && process.env.MCP_RESOURCE_URL !== prodUrl) {
-      urls.add(process.env.MCP_RESOURCE_URL);
+    if (process.env.PREVIEW_MCP_RESOURCE_URL) {
+      urls.add(process.env.PREVIEW_MCP_RESOURCE_URL);
     }
     if (process.env.VERCEL_BRANCH_URL) {
       urls.add(`https://${process.env.VERCEL_BRANCH_URL}/mcp`);
