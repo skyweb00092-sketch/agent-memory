@@ -1,10 +1,9 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { and, eq } from 'drizzle-orm';
@@ -16,7 +15,31 @@ import {
   revokeAgentConnection,
 } from '../lib/workspace';
 
-const execFileAsync = promisify(execFile);
+function runPythonStdin(scriptPath: string, payloadObj: unknown, timeoutMs = 60_000): Promise<string> {
+  const pythonBin = fs.existsSync('/opt/pyenv/shims/python') ? '/opt/pyenv/shims/python' : 'python3';
+  return new Promise((resolve, reject) => {
+    const child = spawn(pythonBin, [scriptPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new Error(`Python helper timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.stdout.on('data', (d) => (stdout += String(d)));
+    child.stderr.on('data', (d) => (stderr += String(d)));
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`Python helper exited ${code}: ${stderr.slice(0, 600)}`));
+    });
+    child.stdin.write(JSON.stringify(payloadObj));
+    child.stdin.end();
+  });
+}
 
 function previewHeaders(extra?: Record<string, string>): Record<string, string> {
   const bypass = process.env.VERCEL_PROTECTION_BYPASS_SECRET;
@@ -148,7 +171,7 @@ async function getRealClerkOAuthToken(
       tmpPy,
       `import sys, json
 from playwright.sync_api import sync_playwright
-payload = json.loads(sys.argv[1])
+payload = json.load(sys.stdin)
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True)
     ctx = b.new_context()
@@ -174,19 +197,11 @@ with sync_playwright() as p:
 `
     );
 
-    const pythonBin = fs.existsSync('/opt/pyenv/shims/python') ? '/opt/pyenv/shims/python' : 'python3';
-    const { stdout } = await execFileAsync(
-      pythonBin,
-      [
-        tmpPy,
-        JSON.stringify({
-          ticket_url: signInToken.url,
-          auth_url: authorizeUrl.toString(),
-          callback_prefix: callbackUrl,
-        }),
-      ],
-      { encoding: 'utf8', timeout: 60_000 }
-    );
+    const stdout = await runPythonStdin(tmpPy, {
+      ticket_url: signInToken.url,
+      auth_url: authorizeUrl.toString(),
+      callback_prefix: callbackUrl,
+    });
     const out = JSON.parse(stdout.trim()) as { final_url?: string };
     const finalUrl = capturedCallbackUrl || (out.final_url?.startsWith(callbackUrl) ? out.final_url : null);
     if (!finalUrl) throw new Error(`Clerk OAuth browser flow did not reach callback`);
@@ -231,10 +246,7 @@ async function verifyDashboardInBrowser(
   const signInToken = (await clerkApi(clerkSecretKey, '/sign_in_tokens', 'POST', {
     user_id: clerkUserId,
     expires_in_seconds: 300,
-  })) as { url: string };
-
-  const loginUrl = new URL(signInToken.url);
-  loginUrl.searchParams.set('redirect_url', `${previewUrl}/`);
+  })) as { url: string; token: string };
 
   const bypassSecret = process.env.VERCEL_PROTECTION_BYPASS_SECRET ?? '';
   const tmpPy = path.join(os.tmpdir(), `dash-check-${randomUUID().slice(0, 8)}.py`);
@@ -242,25 +254,42 @@ async function verifyDashboardInBrowser(
     tmpPy,
     `import sys, json
 from playwright.sync_api import sync_playwright
-payload = json.loads(sys.argv[1])
+payload = json.load(sys.stdin)
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True)
     ctx = b.new_context()
+    page = ctx.new_page()
     if payload.get("bypass"):
         ctx.request.get(
             payload["preview_url"] + "/api/health",
             headers={
                 "x-vercel-protection-bypass": payload["bypass"],
-                "x-vercel-set-bypass-cookie": "true",
+                "x-vercel-set-bypass-cookie": "samesitenone",
             },
+            timeout=30000,
         )
-    page = ctx.new_page()
-    page.goto(payload["login_url"], wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_timeout(2000)
-    if not page.url.startswith(payload["preview_url"]):
-        page.goto(payload["preview_url"] + "/", wait_until="domcontentloaded", timeout=30000)
+    page.goto(payload["preview_url"] + "/", wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_function("() => Boolean(window.Clerk && window.Clerk.loaded)", timeout=25000)
+    page.evaluate(
+        """async (ticket) => {
+            const res = await window.Clerk.client.signIn.create({ strategy: 'ticket', ticket });
+            await window.Clerk.setActive({ session: res.createdSessionId });
+        }""",
+        payload["ticket"],
+    )
+    page.reload(wait_until="domcontentloaded", timeout=30000)
     target_text = "Set up automatic capture on your laptop" if payload["mode"] == "empty" else "View "
-    page.get_by_text(target_text).first.wait_for(timeout=25000)
+    try:
+        page.get_by_text(target_text).first.wait_for(timeout=25000)
+    except Exception:
+        print(json.dumps({
+            "error": "timeout",
+            "url": page.url,
+            "title": page.title(),
+            "body_preview": page.locator("body").inner_text()[:400],
+        }))
+        b.close()
+        sys.exit(0)
     body_overview = page.locator("body").inner_text()
     headings = [h.inner_text().strip() for h in page.locator("main h2").all()]
     timeline_text = ""
@@ -279,59 +308,76 @@ with sync_playwright() as p:
   );
 
   try {
-    const pythonBin = fs.existsSync('/opt/pyenv/shims/python') ? '/opt/pyenv/shims/python' : 'python3';
-    const { stdout } = await execFileAsync(
-      pythonBin,
-      [
-        tmpPy,
-        JSON.stringify({
-          login_url: loginUrl.toString(),
-          preview_url: previewUrl,
-          mode,
-          bypass: bypassSecret,
-        }),
-      ],
-      { encoding: 'utf8', timeout: 60_000 }
+    const stdout = await runPythonStdin(
+      tmpPy,
+      {
+        ticket: signInToken.token,
+        preview_url: previewUrl,
+        mode,
+        bypass: bypassSecret,
+      },
+      90_000
     );
     const out = JSON.parse(stdout.trim()) as {
+      error?: string;
       url: string;
-      headings: string[];
-      body_overview: string;
-      timeline_text: string;
+      title?: string;
+      body_preview?: string;
+      headings?: string[];
+      body_overview?: string;
+      timeline_text?: string;
     };
+    if (out.error) {
+      throw new Error(
+        `Dashboard UI check timed out at ${out.url} (title="${out.title}"): ${out.body_preview}`
+      );
+    }
 
     if (mode === 'empty') {
-      if (!out.body_overview.includes('Set up automatic capture on your laptop')) {
+      if (!out.body_overview?.includes('Set up automatic capture on your laptop')) {
         throw new Error('Browser empty state did not show collector setup instructions');
       }
       if (out.body_overview.includes('Agent Memory Core')) {
         throw new Error('Browser empty state unexpectedly showed hard-coded sample project!');
       }
-      return out;
+      return {
+        url: out.url,
+        headings: out.headings ?? [],
+        body_overview: out.body_overview ?? '',
+        timeline_text: out.timeline_text ?? '',
+      };
     }
 
+    const headings = out.headings ?? [];
     if (expectedNewestFirst) {
       const [firstExpected, secondExpected] = expectedNewestFirst;
-      const idx1 = out.headings.findIndex((h) => h.includes(firstExpected));
-      const idx2 = out.headings.findIndex((h) => h.includes(secondExpected));
+      const idx1 = headings.findIndex((h) => h.includes(firstExpected));
+      const idx2 = headings.findIndex((h) => h.includes(secondExpected));
       if (idx1 === -1 || idx2 === -1 || idx1 > idx2) {
         throw new Error(
-          `Expected project cards ordered newest first (${firstExpected} before ${secondExpected}), got headings=${JSON.stringify(out.headings)}`
+          `Expected project cards ordered newest first (${firstExpected} before ${secondExpected}), got headings=${JSON.stringify(headings)}`
         );
       }
     }
-    if (!out.timeline_text.includes('Where you stopped') || !out.timeline_text.includes('src/auth.ts')) {
+    const timelineText = out.timeline_text ?? '';
+    const bodyOverview = out.body_overview ?? '';
+    if (!timelineText.includes('Where you stopped') || !timelineText.includes('src/auth.ts')) {
       throw new Error('Clicking project card did not open captures timeline with Where you stopped and src/auth.ts');
     }
     if (
-      out.body_overview.includes('sk-') ||
-      out.body_overview.includes('ghp_') ||
-      out.timeline_text.includes('sk-') ||
-      out.timeline_text.includes('ghp_')
+      bodyOverview.includes('sk-') ||
+      bodyOverview.includes('ghp_') ||
+      timelineText.includes('sk-') ||
+      timelineText.includes('ghp_')
     ) {
       throw new Error('Secret literal sk- or ghp_ rendered on browser dashboard UI!');
     }
-    return out;
+    return {
+      url: out.url,
+      headings,
+      body_overview: bodyOverview,
+      timeline_text: timelineText,
+    };
   } finally {
     fs.rmSync(tmpPy, { force: true });
   }
