@@ -12,8 +12,10 @@ import {
   checkUpdateStatusForAgent,
   createTaskForUser,
   ensureOAuthConnectionActive,
+  listProjectsStatusForAgent,
   retrieveContextForAgent,
   saveContextUpdateForAgent,
+  searchMemoryForAgent,
   WorkspaceForbiddenError,
   WorkspaceNotFoundError,
 } from '@/lib/workspace';
@@ -33,10 +35,15 @@ function toolError(errorCode: string, message: string) {
   };
 }
 
-function isExactAudienceMatch(reportedResource: string | undefined, expectedResource: string): boolean {
+function isExactAudienceMatch(
+  reportedResource: string | undefined,
+  expectedResource: string | string[]
+): boolean {
   if (!reportedResource) return true;
-  if (!URL.canParse(reportedResource) || !URL.canParse(expectedResource)) return false;
-  return new URL(reportedResource).href === new URL(expectedResource).href;
+  if (!URL.canParse(reportedResource)) return false;
+  const reportedHref = new URL(reportedResource).href;
+  const expectedList = Array.isArray(expectedResource) ? expectedResource : [expectedResource];
+  return expectedList.some((exp) => URL.canParse(exp) && new URL(exp).href === reportedHref);
 }
 
 export function createAgentMemoryMcpRouteHandlers(options?: {
@@ -48,8 +55,9 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
     ...options?.authOptions,
   } as McpAuthOptions;
 
-  const expectedResourceUrl =
-    typeof mergedAuthOptions.resourceUrl === 'string'
+  const expectedResourceUrl: string | string[] =
+    typeof mergedAuthOptions.resourceUrl === 'string' ||
+    Array.isArray(mergedAuthOptions.resourceUrl)
       ? mergedAuthOptions.resourceUrl
       : mcpAuthOptions.resourceUrl;
 
@@ -136,7 +144,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
         {
           title: 'Get Task Context',
           description:
-            'Retrieve project summary, tasks, last confirmed checkpoint, and agent update instructions so a new session can continue work seamlessly.',
+            'Retrieve project summary, latest "Where you stopped" summary, recent automatic captures, tasks, confirmed checkpoint, and agent instructions.',
           inputSchema: z.object({
             projectId: z.string().optional(),
             taskId: z.string().optional(),
@@ -400,6 +408,111 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
             return toolError(
               status.toUpperCase(),
               err instanceof Error ? err.message : 'Failed to suggest task'
+            );
+          }
+        }
+      );
+
+      server.registerTool(
+        'search_memory',
+        {
+          title: 'Search Memory',
+          description:
+            'Search across automatic captures and "Where you stopped" summaries for the signed-in user using Postgres full-text search, newest matches first.',
+          inputSchema: z.object({
+            query: z.string().min(1),
+            project: z.string().optional(),
+          }),
+        },
+        async (args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:search_memory',
+              connectionId: auth.connectionId,
+              status: auth.diagStatus,
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          try {
+            const result = await searchMemoryForAgent({
+              userId: auth.userId,
+              query: args.query,
+              project: args.project,
+            });
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:search_memory',
+              connectionId: auth.connectionId,
+              status: 'ok',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+          } catch (err) {
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:search_memory',
+              connectionId: auth.connectionId,
+              status: 'internal_error',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return toolError(
+              'INTERNAL_ERROR',
+              err instanceof Error ? err.message : 'Failed to search memory'
+            );
+          }
+        }
+      );
+
+      server.registerTool(
+        'list_projects_status',
+        {
+          title: 'List Projects Status',
+          description:
+            'List every project for the signed-in user with its latest "Where you stopped" summary and last activity timestamp, newest activity first.',
+          inputSchema: z.object({}),
+        },
+        async (_args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:list_projects_status',
+              connectionId: auth.connectionId,
+              status: auth.diagStatus,
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          try {
+            const result = await listProjectsStatusForAgent(auth.userId);
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:list_projects_status',
+              connectionId: auth.connectionId,
+              status: 'ok',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+          } catch (err) {
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:list_projects_status',
+              connectionId: auth.connectionId,
+              status: 'internal_error',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return toolError(
+              'INTERNAL_ERROR',
+              err instanceof Error ? err.message : 'Failed to list project statuses'
             );
           }
         }

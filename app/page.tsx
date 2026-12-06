@@ -12,13 +12,9 @@ async function AuthenticatedWorkspace() {
 
   const raw = await getWorkspaceSnapshot(userId);
   const payload: WorkspacePayload = {
-    activeProject: {
-      id: raw.activeProject.id,
-      name: raw.activeProject.name,
-      summary: raw.activeProject.summary,
-      lastConfirmedCheckpoint: raw.activeProject.lastConfirmedCheckpoint ?? null,
-      nextCheckpointSeq: raw.activeProject.nextCheckpointSeq,
-    },
+    projects: raw.projects,
+    activeProject: raw.activeProject,
+    capturesByProject: raw.capturesByProject,
     tasks: raw.tasks.map((t) => ({
       id: t.id,
       projectId: t.projectId,

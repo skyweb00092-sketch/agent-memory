@@ -9,6 +9,7 @@ export type DiagnosticStatus =
   | 'revoked'
   | 'forbidden'
   | 'not_found'
+  | 'rate_limited'
   | 'temporary_error'
   | 'unknown_status'
   | 'invalid_request'
@@ -22,9 +23,12 @@ const ALLOWED_OPERATIONS = new Set<string>([
   'mcp:tools/call:save_context_update',
   'mcp:tools/call:check_update_status',
   'mcp:tools/call:suggest_task',
+  'mcp:tools/call:search_memory',
+  'mcp:tools/call:list_projects_status',
   'mcp:tools/call:unknown',
   'mcp:ping',
   'mcp:other',
+  'api:capture',
   'http:get_sse',
   'http:delete_session',
   'http:rejected',

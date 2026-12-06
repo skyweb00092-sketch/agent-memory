@@ -45,8 +45,31 @@ export function resolveClerkIssuerUrl(publishableKey = process.env.NEXT_PUBLIC_C
   return undefined;
 }
 
+export function resolveMcpResourceUrls(): string | string[] {
+  if (process.env.VERCEL_ENV === 'preview') {
+    const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    const prodUrl = prodHost ? `https://${prodHost}/mcp` : undefined;
+    const urls = new Set<string>();
+
+    if (process.env.MCP_RESOURCE_URL && process.env.MCP_RESOURCE_URL !== prodUrl) {
+      urls.add(process.env.MCP_RESOURCE_URL);
+    }
+    if (process.env.VERCEL_BRANCH_URL) {
+      urls.add(`https://${process.env.VERCEL_BRANCH_URL}/mcp`);
+    }
+    if (process.env.VERCEL_URL) {
+      urls.add(`https://${process.env.VERCEL_URL}/mcp`);
+    }
+    const list = Array.from(urls);
+    if (list.length === 1) return list[0];
+    if (list.length > 1) return list;
+  }
+
+  return resolveMcpResourceUrl();
+}
+
 export const mcpAuthOptions = {
-  resourceUrl: resolveMcpResourceUrl(),
+  resourceUrl: resolveMcpResourceUrls(),
   requiredScopes: ['profile'],
   discoverable: false,
 } satisfies McpAuthOptions;

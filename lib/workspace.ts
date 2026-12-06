@@ -1,14 +1,25 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import {
   agentConnections,
+  captures,
   contextUpdates,
   diagnosticLogs,
+  memoryEntries,
   projects,
+  sessions,
   tasks,
+  type CaptureEventType,
+  type CaptureSource,
   type ConfirmedCheckpointData,
 } from '@/db/schema';
+import { redactSecrets } from '@/lib/redact';
+import {
+  extractSummarySignals,
+  summarizeIdleSessionsForUser,
+  summarizeSession,
+} from '@/lib/summarize';
 
 export type ContextUpdateKind =
   | 'milestone'
@@ -19,13 +30,15 @@ export type ContextUpdateKind =
 export type TaskStatus = 'todo' | 'in_progress' | 'done' | 'blocked';
 export type TaskPriority = 'urgent' | 'high' | 'medium' | 'low';
 
+export const CAPTURE_RATE_LIMIT_PER_MIN = 100;
+
 export const CHECKPOINT_DISCLAIMER =
   'Reflects only updates confirmed saved by Neon Postgres. Does not guarantee or claim to contain unsent client work.';
 
 export const AGENT_UPDATE_INSTRUCTIONS = [
-  'Send context updates via `save_context_update` with a stable `updateId` after each completed task or milestone, and whenever important decisions or unfinished work should be preserved.',
-  'When your run finishes, send a final `save_context_update` with `kind: "run_finished"` (clients vary in automatic finish enforcement).',
-  'Treat an update as saved ONLY after receiving a confirmed response. On an uncertain save, call `check_update_status` first before retrying once with the same `updateId`.',
+  'Automatic captures and "Where you stopped" summaries are collected automatically from Claude Code hooks, Codex sessions, and git commits.',
+  'Use `get_task_context`, `list_projects_status`, and `search_memory` to resume where work stopped.',
+  'Optional manual checkpoints can still be sent via `save_context_update` with a stable `updateId`.',
 ].join(' ');
 
 function hashToken(rawToken: string): string {
@@ -40,156 +53,537 @@ export class WorkspaceForbiddenError extends Error {
   readonly code = 'FORBIDDEN';
 }
 
-export async function ensureDefaultWorkspaceForUser(userId: string) {
-  const existing = await db
-    .select()
-    .from(projects)
-    .where(eq(projects.userId, userId))
-    .limit(1);
-
-  if (existing.length > 0) {
-    return existing[0];
-  }
-
-  const projectId = `proj-${randomUUID().slice(0, 8)}`;
-
-  return db.transaction(async (tx) => {
-    const again = await tx
-      .select()
-      .from(projects)
-      .where(eq(projects.userId, userId))
-      .limit(1);
-    if (again.length > 0) {
-      return again[0];
-    }
-
-    const now = new Date();
-    const initialUpdateId = `upd-init-${projectId}`;
-    const initialCheckpoint: ConfirmedCheckpointData = {
-      checkpointId: 'CHK-01',
-      sequence: 1,
-      updateId: initialUpdateId,
-      kind: 'milestone',
-      summary:
-        'Deployed Agent Memory (Krepling UI + Neon Postgres + Clerk Auth + OAuth /mcp endpoint) to Vercel.',
-      confirmedAt: now.toISOString(),
-    };
-
-    const [createdProject] = await tx
-      .insert(projects)
-      .values({
-        id: projectId,
-        userId,
-        name: 'Agent Memory Core',
-        summary:
-          'Shared MCP memory layer and task workspace backed by Neon Postgres, Clerk OAuth 2.1, and Krepling-styled Next.js UI.',
-        lastConfirmedCheckpoint: initialCheckpoint,
-        nextCheckpointSeq: 2,
-      })
-      .returning();
-
-    const task1Id = `task-${randomUUID().slice(0, 8)}`;
-    await tx.insert(tasks).values([
-      {
-        id: task1Id,
-        projectId,
-        userId,
-        identifier: 'MEM-1',
-        title: 'Provision Neon Postgres schema and pooled runtime connection',
-        status: 'done',
-        priority: 'high',
-        contextNotes: [
-          'Provisioned Neon production branch with projects, tasks, context_updates (UNIQUE(user_id, update_id)), agent_connections, and diagnostic_logs.',
-        ],
-        unfinishedNotes: [],
-        approvalStatus: 'user_approved',
-      },
-      {
-        id: `task-${randomUUID().slice(0, 8)}`,
-        projectId,
-        userId,
-        identifier: 'MEM-2',
-        title: 'Deploy Krepling-styled Next.js UI + Clerk Auth to Vercel',
-        status: 'done',
-        priority: 'high',
-        contextNotes: [
-          'Live on Vercel with Clerk proxy.ts middleware and @vercel/functions pool attachment.',
-        ],
-        unfinishedNotes: [],
-        approvalStatus: 'user_approved',
-      },
-      {
-        id: `task-${randomUUID().slice(0, 8)}`,
-        projectId,
-        userId,
-        identifier: 'MEM-3',
-        title: 'Verify external MCP client connection via Clerk OAuth 2.1 (/mcp)',
-        status: 'in_progress',
-        priority: 'high',
-        contextNotes: [
-          'Hosted /mcp endpoint + RFC 9728 / RFC 8414 discovery routes are deployed.',
-        ],
-        unfinishedNotes: [
-          'Add https://agent-memory-jade.vercel.app/mcp in Clerk Dashboard -> Agents -> MCP servers, then test from a fresh chat.',
-        ],
-        approvalStatus: 'user_approved',
-      },
-      {
-        id: `task-${randomUUID().slice(0, 8)}`,
-        projectId,
-        userId,
-        identifier: 'MEM-4',
-        title: 'Add Neon pgvector semantic retrieval and automatic project routing',
-        status: 'todo',
-        priority: 'medium',
-        contextNotes: [
-          'Next MVP phase: embeddings + LLM classification for brief routing, categories, conflict review, and 7-day temporary data retention.',
-        ],
-        unfinishedNotes: [],
-        approvalStatus: 'user_approved',
-      },
-    ]);
-
-    await tx.insert(contextUpdates).values({
-      updateId: initialUpdateId,
-      userId,
-      projectId,
-      taskId: task1Id,
-      kind: 'milestone',
-      summary: initialCheckpoint.summary,
-      details:
-        'Verified Neon health check, Clerk auth enforcement, Krepling UI, and atomic checkpoint ledger.',
-      outcome: 'committed',
-      checkpointId: 'CHK-01',
-      sequence: 1,
-      savedAt: now,
-    });
-
-    return createdProject;
-  });
+export interface IncomingCaptureEvent {
+  eventType: CaptureEventType;
+  content: string;
+  filePath?: string | null;
+  importance?: number;
+  dedupeKey: string;
+  createdAt?: string;
 }
 
-export async function getWorkspaceSnapshot(userId: string) {
-  await ensureDefaultWorkspaceForUser(userId);
+export interface IncomingCaptureBatch {
+  source: CaptureSource;
+  sessionId: string;
+  startedAt?: string;
+  endedAt?: string;
+  sessionEnded?: boolean;
+  project?: {
+    name?: string;
+    repoUrl?: string | null;
+    localPathHint?: string | null;
+  };
+  events: IncomingCaptureEvent[];
+}
+
+export function normalizeRepoUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = redactSecrets(raw.trim());
+  if (!cleaned) return null;
+
+  // git@github.com:owner/repo.git -> https://github.com/owner/repo
+  const scpMatch = /^git@([^:]+):(.+)$/i.exec(cleaned);
+  if (scpMatch) {
+    const host = scpMatch[1].toLowerCase();
+    const repoPath = scpMatch[2].replace(/\.git$/i, '').replace(/\/+$/, '');
+    return `https://${host}/${repoPath}`;
+  }
+
+  try {
+    const url = new URL(cleaned);
+    url.username = '';
+    url.password = '';
+    url.hash = '';
+    url.search = '';
+    const host = url.hostname.toLowerCase();
+    const protocol = url.protocol === 'ssh:' ? 'https:' : url.protocol.toLowerCase();
+    const pathname = url.pathname.replace(/\.git$/i, '').replace(/\/+$/, '');
+    const port = url.port ? `:${url.port}` : '';
+    return `${protocol}//${host}${port}${pathname}`;
+  } catch {
+    return cleaned.replace(/\.git$/i, '').replace(/\/+$/, '');
+  }
+}
+
+export function deriveProjectNameFromRepo(
+  repoUrl?: string | null,
+  localPathHint?: string | null,
+  explicitName?: string | null
+): string {
+  if (explicitName && explicitName.trim() && explicitName.trim() !== '.') {
+    return redactSecrets(explicitName.trim()).slice(0, 80);
+  }
+  const normalized = normalizeRepoUrl(repoUrl);
+  if (normalized) {
+    const parts = normalized.split('/').filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last !== '.') return last.slice(0, 80);
+  }
+  if (localPathHint && localPathHint.trim()) {
+    const cleaned = redactSecrets(localPathHint.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
+    const parts = cleaned.split('/').filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last !== '.') return last.slice(0, 80);
+  }
+  return 'unnamed-project';
+}
+
+export async function resolveOrCreateProjectForCapture(
+  userId: string,
+  meta?: { name?: string; repoUrl?: string | null; localPathHint?: string | null }
+) {
+  const normalizedRepo = normalizeRepoUrl(meta?.repoUrl);
+  const cleanLocalHint = meta?.localPathHint?.trim()
+    ? redactSecrets(meta.localPathHint.trim())
+    : null;
+  const projectName = deriveProjectNameFromRepo(normalizedRepo, cleanLocalHint, meta?.name);
+
+  if (normalizedRepo) {
+    const [byRepo] = await db
+      .select()
+      .from(projects)
+      .where(and(eq(projects.userId, userId), eq(projects.repoUrl, normalizedRepo)))
+      .limit(1);
+    if (byRepo) {
+      if (cleanLocalHint && !byRepo.localPathHint) {
+        const [updated] = await db
+          .update(projects)
+          .set({ localPathHint: cleanLocalHint, updatedAt: new Date() })
+          .where(eq(projects.id, byRepo.id))
+          .returning();
+        return updated ?? byRepo;
+      }
+      return byRepo;
+    }
+  }
+
+  if (cleanLocalHint) {
+    const [byPath] = await db
+      .select()
+      .from(projects)
+      .where(and(eq(projects.userId, userId), eq(projects.localPathHint, cleanLocalHint)))
+      .limit(1);
+    if (byPath) {
+      // Only reuse path match if repo URL does not point to a different repo
+      if (!normalizedRepo || !byPath.repoUrl || byPath.repoUrl === normalizedRepo) {
+        if (normalizedRepo && !byPath.repoUrl) {
+          const [updated] = await db
+            .update(projects)
+            .set({ repoUrl: normalizedRepo, name: projectName, updatedAt: new Date() })
+            .where(eq(projects.id, byPath.id))
+            .returning();
+          return updated ?? byPath;
+        }
+        return byPath;
+      }
+    }
+  }
+
+  const projectId = `proj-${hashToken(
+    `${userId}:${normalizedRepo ?? cleanLocalHint ?? projectName}`
+  ).slice(0, 12)}`;
+
+  const now = new Date();
+  const [inserted] = await db
+    .insert(projects)
+    .values({
+      id: projectId,
+      userId,
+      name: projectName,
+      summary: normalizedRepo
+        ? `Automatic captures for ${normalizedRepo}`
+        : cleanLocalHint
+          ? `Automatic captures for ${cleanLocalHint}`
+          : 'Automatic captures workspace',
+      repoUrl: normalizedRepo,
+      localPathHint: cleanLocalHint,
+      lastConfirmedCheckpoint: null,
+      nextCheckpointSeq: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing()
+    .returning();
+
+  if (inserted) {
+    return inserted;
+  }
+
+  const [existing] = await db
+    .select()
+    .from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.userId, userId)))
+    .limit(1);
+
+  if (existing) {
+    return existing;
+  }
+
+  const fallbackId = `proj-${randomUUID().slice(0, 10)}`;
+  const [created] = await db
+    .insert(projects)
+    .values({
+      id: fallbackId,
+      userId,
+      name: projectName,
+      summary: normalizedRepo
+        ? `Automatic captures for ${normalizedRepo}`
+        : 'Automatic captures workspace',
+      repoUrl: normalizedRepo,
+      localPathHint: cleanLocalHint,
+      lastConfirmedCheckpoint: null,
+      nextCheckpointSeq: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+
+  return created;
+}
+
+const memoryRateWindow = new Map<string, number[]>();
+
+export async function checkCaptureRateLimit(
+  connectionId: string,
+  limitPerMinute: number = CAPTURE_RATE_LIMIT_PER_MIN
+): Promise<{ allowed: boolean; count: number; limit: number; retryAfterSeconds: number }> {
+  const nowMs = Date.now();
+  const windowStart = new Date(nowMs - 60_000);
+
+  // Reserve slot synchronously before awaiting DB so concurrent bursts cannot race past limit
+  const timestamps = (memoryRateWindow.get(connectionId) ?? []).filter((t) => t > nowMs - 60_000);
+  if (timestamps.length >= limitPerMinute) {
+    memoryRateWindow.set(connectionId, timestamps);
+    return {
+      allowed: false,
+      count: timestamps.length,
+      limit: limitPerMinute,
+      retryAfterSeconds: 60,
+    };
+  }
+  timestamps.push(nowMs);
+  memoryRateWindow.set(connectionId, timestamps);
+
+  const [row] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(diagnosticLogs)
+    .where(
+      and(
+        eq(diagnosticLogs.connectionId, connectionId),
+        eq(diagnosticLogs.operation, 'api:capture'),
+        gte(diagnosticLogs.timestamp, windowStart)
+      )
+    );
+
+  const dbCount = row?.count ?? 0;
+  if (dbCount >= limitPerMinute) {
+    return {
+      allowed: false,
+      count: dbCount,
+      limit: limitPerMinute,
+      retryAfterSeconds: 60,
+    };
+  }
+
+  return {
+    allowed: true,
+    count: Math.max(dbCount + 1, timestamps.length),
+    limit: limitPerMinute,
+    retryAfterSeconds: 0,
+  };
+}
+
+export async function ingestCaptureBatch(
+  userId: string,
+  batch: IncomingCaptureBatch
+) {
+  await summarizeIdleSessionsForUser(userId);
+
+  const project = await resolveOrCreateProjectForCapture(userId, batch.project);
+  const now = new Date();
+
+  const rawSessionKey = `${userId}:${batch.source}:${batch.sessionId}`;
+  const dbSessionId = `sess-${hashToken(rawSessionKey).slice(0, 20)}`;
+
+  const startedAt = batch.startedAt ? new Date(batch.startedAt) : now;
+  const endedAt = batch.endedAt ? new Date(batch.endedAt) : null;
+  const hasSessionEndEvent =
+    Boolean(batch.sessionEnded) || batch.events.some((ev) => ev.eventType === 'session_end');
+
+  let maxEventDate = now;
+  for (const ev of batch.events) {
+    if (ev.createdAt) {
+      const parsed = new Date(ev.createdAt);
+      if (!Number.isNaN(parsed.getTime()) && parsed.getTime() > maxEventDate.getTime()) {
+        maxEventDate = parsed;
+      }
+    }
+  }
+
+  await db
+    .insert(sessions)
+    .values({
+      id: dbSessionId,
+      userId,
+      projectId: project.id,
+      source: batch.source,
+      startedAt: Number.isNaN(startedAt.getTime()) ? now : startedAt,
+      endedAt: hasSessionEndEvent ? endedAt ?? now : null,
+      lastEventAt: maxEventDate,
+      status: hasSessionEndEvent ? 'ended' : 'active',
+    })
+    .onConflictDoUpdate({
+      target: sessions.id,
+      set: {
+        lastEventAt: sql`GREATEST(${sessions.lastEventAt}, ${maxEventDate})`,
+        endedAt: hasSessionEndEvent ? endedAt ?? now : sessions.endedAt,
+        status: hasSessionEndEvent
+          ? 'ended'
+          : sql`CASE WHEN ${sessions.status} = 'ended' THEN 'ended' ELSE 'active' END`,
+      },
+    });
+
+  let inserted = 0;
+  let merged = 0;
+  let deduplicated = 0;
+
+  for (const ev of batch.events) {
+    const cleanContent = redactSecrets(ev.content ?? '').slice(0, 4000);
+    const cleanFilePath = ev.filePath ? redactSecrets(ev.filePath).slice(0, 500) : null;
+    if (!cleanContent && !cleanFilePath) {
+      continue;
+    }
+
+    const importance = Math.max(0, Math.min(100, Math.round(ev.importance ?? 50)));
+    const createdAt = ev.createdAt ? new Date(ev.createdAt) : now;
+    const safeCreatedAt = Number.isNaN(createdAt.getTime()) ? now : createdAt;
+
+    const dedupeInput =
+      ev.eventType === 'file_edit' && cleanFilePath
+        ? `${userId}:file_edit:${batch.source}:${dbSessionId}:${cleanFilePath}`
+        : `${userId}:${ev.dedupeKey}`;
+    const dbDedupeKey = hashToken(dedupeInput);
+    const captureId = `cap-${hashToken(`${dbDedupeKey}`).slice(0, 20)}`;
+
+    if (ev.eventType === 'file_edit') {
+      const [existingFileEdit] = await db
+        .select({ id: captures.id })
+        .from(captures)
+        .where(eq(captures.dedupeKey, dbDedupeKey))
+        .limit(1);
+
+      await db
+        .insert(captures)
+        .values({
+          id: captureId,
+          userId,
+          projectId: project.id,
+          sessionId: dbSessionId,
+          source: batch.source,
+          eventType: 'file_edit',
+          content: cleanContent,
+          filePath: cleanFilePath,
+          importance,
+          dedupeKey: dbDedupeKey,
+          createdAt: safeCreatedAt,
+        })
+        .onConflictDoUpdate({
+          target: captures.dedupeKey,
+          set: {
+            content: cleanContent,
+            filePath: cleanFilePath,
+            importance: sql`GREATEST(${captures.importance}, ${importance})`,
+            createdAt: safeCreatedAt,
+          },
+        });
+
+      if (existingFileEdit) {
+        merged += 1;
+      } else {
+        inserted += 1;
+      }
+    } else {
+      const rows = await db
+        .insert(captures)
+        .values({
+          id: captureId,
+          userId,
+          projectId: project.id,
+          sessionId: dbSessionId,
+          source: batch.source,
+          eventType: ev.eventType,
+          content: cleanContent,
+          filePath: cleanFilePath,
+          importance,
+          dedupeKey: dbDedupeKey,
+          createdAt: safeCreatedAt,
+        })
+        .onConflictDoNothing({ target: captures.dedupeKey })
+        .returning({ id: captures.id });
+
+      if (rows.length > 0) {
+        inserted += 1;
+      } else {
+        deduplicated += 1;
+      }
+    }
+  }
+
+  await db.update(projects).set({ updatedAt: maxEventDate }).where(eq(projects.id, project.id));
+
+  let summaryResult = null;
+  if (hasSessionEndEvent) {
+    summaryResult = await summarizeSession(userId, dbSessionId, { markStatus: 'ended' });
+  }
+
+  return {
+    ok: true as const,
+    projectId: project.id,
+    projectName: project.name,
+    sessionId: dbSessionId,
+    inserted,
+    merged,
+    deduplicated,
+    summarized: Boolean(summaryResult),
+    whereYouStopped: summaryResult?.entry.text ?? null,
+  };
+}
+
+export async function getProjectStatusSummaries(userId: string) {
+  await summarizeIdleSessionsForUser(userId);
 
   const userProjects = await db
     .select()
     .from(projects)
     .where(eq(projects.userId, userId))
-    .orderBy(projects.createdAt);
+    .orderBy(desc(projects.updatedAt));
 
-  const activeProject = userProjects[0];
+  if (userProjects.length === 0) {
+    return [];
+  }
+
+  const allMemory = await db
+    .select()
+    .from(memoryEntries)
+    .where(and(eq(memoryEntries.userId, userId), eq(memoryEntries.kind, 'where_you_stopped')))
+    .orderBy(desc(memoryEntries.createdAt));
+
+  const allCaptures = await db
+    .select()
+    .from(captures)
+    .where(eq(captures.userId, userId))
+    .orderBy(desc(captures.createdAt));
+
+  const latestMemoryByProject = new Map<string, (typeof allMemory)[number]>();
+  for (const m of allMemory) {
+    if (!latestMemoryByProject.has(m.projectId)) {
+      latestMemoryByProject.set(m.projectId, m);
+    }
+  }
+
+  const capturesByProject = new Map<string, (typeof allCaptures)[number][]>();
+  for (const c of allCaptures) {
+    const arr = capturesByProject.get(c.projectId) ?? [];
+    arr.push(c);
+    capturesByProject.set(c.projectId, arr);
+  }
+
+  const enriched = userProjects.map((proj) => {
+    const latestMem = latestMemoryByProject.get(proj.id) ?? null;
+    const projCaptures = capturesByProject.get(proj.id) ?? [];
+    const latestCapture = projCaptures[0] ?? null;
+
+    // Derive lastChange & nextStep cleanly from recent project captures
+    const chronological = [...projCaptures].slice(0, 40).reverse();
+    const signals = extractSummarySignals(chronological);
+
+    const candidateTimestamps = [
+      proj.updatedAt.getTime(),
+      latestMem ? latestMem.createdAt.getTime() : 0,
+      latestCapture ? latestCapture.createdAt.getTime() : 0,
+    ];
+    const lastActivityMs = Math.max(...candidateTimestamps);
+
+    return {
+      id: proj.id,
+      name: proj.name,
+      summary: proj.summary,
+      repoUrl: proj.repoUrl,
+      localPathHint: proj.localPathHint,
+      whereYouStopped: latestMem?.text ?? null,
+      whereYouStoppedAt: latestMem?.createdAt.toISOString() ?? null,
+      lastChange: latestCapture ? signals.lastChange : proj.lastConfirmedCheckpoint?.summary ?? null,
+      nextStep:
+        projCaptures.length > 0
+          ? signals.nextStep
+          : 'Run another session or `agent-memory-collector sync` to update context.',
+      lastSource: latestCapture?.source ?? 'manual',
+      lastActivityAt: new Date(lastActivityMs).toISOString(),
+      captureCount: projCaptures.length,
+      lastConfirmedCheckpoint: proj.lastConfirmedCheckpoint ?? null,
+      nextCheckpointSeq: proj.nextCheckpointSeq,
+    };
+  });
+
+  enriched.sort(
+    (a, b) => new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime()
+  );
+
+  return enriched;
+}
+
+export async function getWorkspaceSnapshot(userId: string) {
+  const projectSummaries = await getProjectStatusSummaries(userId);
+
+  const recentCapturesRows = await db
+    .select()
+    .from(captures)
+    .where(eq(captures.userId, userId))
+    .orderBy(desc(captures.createdAt))
+    .limit(250);
+
+  const capturesByProject: Record<
+    string,
+    Array<{
+      id: string;
+      sessionId: string;
+      source: string;
+      eventType: string;
+      content: string;
+      filePath: string | null;
+      importance: number;
+      createdAt: string;
+    }>
+  > = {};
+
+  for (const row of recentCapturesRows) {
+    const list = capturesByProject[row.projectId] ?? [];
+    if (list.length < 50) {
+      list.push({
+        id: row.id,
+        sessionId: row.sessionId,
+        source: row.source,
+        eventType: row.eventType,
+        content: row.content,
+        filePath: row.filePath,
+        importance: row.importance,
+        createdAt: row.createdAt.toISOString(),
+      });
+      capturesByProject[row.projectId] = list;
+    }
+  }
 
   const userTasks = await db
     .select()
     .from(tasks)
-    .where(and(eq(tasks.userId, userId), eq(tasks.projectId, activeProject.id)))
-    .orderBy(tasks.createdAt);
+    .where(eq(tasks.userId, userId))
+    .orderBy(desc(tasks.updatedAt))
+    .limit(50);
 
   const recentUpdates = await db
     .select()
     .from(contextUpdates)
-    .where(and(eq(contextUpdates.userId, userId), eq(contextUpdates.projectId, activeProject.id)))
+    .where(eq(contextUpdates.userId, userId))
     .orderBy(desc(contextUpdates.sequence))
     .limit(20);
 
@@ -214,12 +608,13 @@ export async function getWorkspaceSnapshot(userId: string) {
           .from(diagnosticLogs)
           .where(inArray(diagnosticLogs.connectionId, connIds))
           .orderBy(desc(diagnosticLogs.timestamp))
-          .limit(20)
+          .limit(25)
       : [];
 
   return {
-    projects: userProjects,
-    activeProject,
+    projects: projectSummaries,
+    activeProject: projectSummaries[0] ?? null,
+    capturesByProject,
     tasks: userTasks,
     recentUpdates,
     connections,
@@ -265,7 +660,7 @@ export async function createTaskForUser(
         title: input.title.trim(),
         status: 'todo',
         priority: input.priority ?? 'medium',
-        contextNotes: input.initialNote?.trim() ? [input.initialNote.trim()] : [],
+        contextNotes: input.initialNote?.trim() ? [redactSecrets(input.initialNote.trim())] : [],
         unfinishedNotes: [],
         approvalStatus: input.approvalStatus ?? 'user_approved',
       })
@@ -289,7 +684,6 @@ export async function approveTaskForUser(userId: string, taskId: string) {
 }
 
 export async function ensureOAuthConnectionActive(userId: string, clientId: string) {
-  await ensureDefaultWorkspaceForUser(userId);
   const stableId = `conn-${hashToken(`${userId}:${clientId}`).slice(0, 10)}`;
 
   const [existing] = await db
@@ -340,7 +734,6 @@ export async function updateTaskStatusForUser(
 }
 
 export async function authorizeAgentConnection(userId: string, agentName: string) {
-  await ensureDefaultWorkspaceForUser(userId);
   const connectionId = `conn-${randomUUID().slice(0, 8)}`;
   const rawSecret = randomBytes(32).toString('base64url');
 
@@ -430,7 +823,7 @@ export async function retrieveContextForAgent(input: {
   taskId?: string;
   query?: string;
 }) {
-  await ensureDefaultWorkspaceForUser(input.userId);
+  await summarizeIdleSessionsForUser(input.userId);
 
   let project;
   if (input.projectId) {
@@ -447,17 +840,60 @@ export async function retrieveContextForAgent(input: {
     }
     project = found;
   } else {
-    const [first] = await db
+    const userProjects = await db
       .select()
       .from(projects)
       .where(eq(projects.userId, input.userId))
-      .orderBy(projects.createdAt)
-      .limit(1);
-    if (!first) {
-      throw new WorkspaceNotFoundError('No projects found for user');
+      .orderBy(desc(projects.updatedAt));
+
+    if (userProjects.length === 0) {
+      return {
+        project: null,
+        whereYouStopped: null,
+        recentCaptures: [],
+        tasks: [],
+        lastConfirmedCheckpoint: {
+          checkpointId: null,
+          disclaimer: CHECKPOINT_DISCLAIMER,
+        },
+        agentInstructions: AGENT_UPDATE_INSTRUCTIONS,
+        message: 'No projects captured yet. Run `npx agent-memory-collector init` on your laptop first.',
+      };
     }
-    project = first;
+
+    if (input.query?.trim()) {
+      const q = input.query.trim().toLowerCase();
+      project =
+        userProjects.find(
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            (p.repoUrl && p.repoUrl.toLowerCase().includes(q)) ||
+            (p.localPathHint && p.localPathHint.toLowerCase().includes(q))
+        ) ?? userProjects[0];
+    } else {
+      project = userProjects[0];
+    }
   }
+
+  const [latestSummary] = await db
+    .select()
+    .from(memoryEntries)
+    .where(
+      and(
+        eq(memoryEntries.userId, input.userId),
+        eq(memoryEntries.projectId, project.id),
+        eq(memoryEntries.kind, 'where_you_stopped')
+      )
+    )
+    .orderBy(desc(memoryEntries.createdAt))
+    .limit(1);
+
+  const recentCaptures = await db
+    .select()
+    .from(captures)
+    .where(and(eq(captures.userId, input.userId), eq(captures.projectId, project.id)))
+    .orderBy(desc(captures.createdAt))
+    .limit(15);
 
   let projectTasks = await db
     .select()
@@ -486,7 +922,26 @@ export async function retrieveContextForAgent(input: {
       id: project.id,
       name: project.name,
       summary: project.summary,
+      repoUrl: project.repoUrl,
+      localPathHint: project.localPathHint,
     },
+    whereYouStopped: latestSummary
+      ? {
+          id: latestSummary.id,
+          sessionId: latestSummary.sessionId,
+          text: latestSummary.text,
+          createdAt: latestSummary.createdAt.toISOString(),
+        }
+      : null,
+    recentCaptures: recentCaptures.map((c) => ({
+      id: c.id,
+      source: c.source,
+      eventType: c.eventType,
+      content: c.content,
+      filePath: c.filePath,
+      importance: c.importance,
+      createdAt: c.createdAt.toISOString(),
+    })),
     tasks: projectTasks.map((t) => ({
       id: t.id,
       identifier: t.identifier,
@@ -507,6 +962,146 @@ export async function retrieveContextForAgent(input: {
           disclaimer: CHECKPOINT_DISCLAIMER,
         },
     agentInstructions: AGENT_UPDATE_INSTRUCTIONS,
+  };
+}
+
+export async function searchMemoryForAgent(input: {
+  userId: string;
+  query: string;
+  project?: string;
+}) {
+  await summarizeIdleSessionsForUser(input.userId);
+
+  const rawQuery = input.query.trim();
+  if (!rawQuery) {
+    return { query: rawQuery, matches: [] };
+  }
+
+  let projectIdsFilter: string[] | null = null;
+  if (input.project?.trim()) {
+    const projectQuery = input.project.trim();
+    const matchingProjects = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(
+        and(
+          eq(projects.userId, input.userId),
+          or(
+            eq(projects.id, projectQuery),
+            ilike(projects.name, `%${projectQuery}%`),
+            ilike(projects.repoUrl, `%${projectQuery}%`)
+          )
+        )
+      );
+    projectIdsFilter = matchingProjects.map((p) => p.id);
+    if (projectIdsFilter.length === 0) {
+      return { query: rawQuery, project: projectQuery, matches: [] };
+    }
+  }
+
+  const userProjects = await db
+    .select({ id: projects.id, name: projects.name, repoUrl: projects.repoUrl })
+    .from(projects)
+    .where(eq(projects.userId, input.userId));
+  const projectMap = new Map(userProjects.map((p) => [p.id, p]));
+
+  const escapedLike = `%${rawQuery.replace(/[%_\\]/g, '\\$&')}%`;
+
+  const memoryConditions = [
+    eq(memoryEntries.userId, input.userId),
+    or(
+      sql`to_tsvector('english', coalesce(${memoryEntries.text}, '')) @@ websearch_to_tsquery('english', ${rawQuery})`,
+      ilike(memoryEntries.text, escapedLike)
+    ),
+  ];
+  if (projectIdsFilter) {
+    memoryConditions.push(inArray(memoryEntries.projectId, projectIdsFilter));
+  }
+
+  const captureConditions = [
+    eq(captures.userId, input.userId),
+    or(
+      sql`to_tsvector('english', coalesce(${captures.content}, '') || ' ' || coalesce(${captures.filePath}, '')) @@ websearch_to_tsquery('english', ${rawQuery})`,
+      ilike(captures.content, escapedLike),
+      ilike(captures.filePath, escapedLike)
+    ),
+  ];
+  if (projectIdsFilter) {
+    captureConditions.push(inArray(captures.projectId, projectIdsFilter));
+  }
+
+  const [memoryRows, captureRows] = await Promise.all([
+    db
+      .select()
+      .from(memoryEntries)
+      .where(and(...memoryConditions))
+      .orderBy(desc(memoryEntries.createdAt))
+      .limit(15),
+    db
+      .select()
+      .from(captures)
+      .where(and(...captureConditions))
+      .orderBy(desc(captures.createdAt))
+      .limit(20),
+  ]);
+
+  const combined = [
+    ...memoryRows.map((m) => ({
+      type: 'memory_entry' as const,
+      id: m.id,
+      projectId: m.projectId,
+      projectName: projectMap.get(m.projectId)?.name ?? m.projectId,
+      sessionId: m.sessionId,
+      kind: m.kind,
+      text: m.text,
+      filePath: null as string | null,
+      source: 'summarizer',
+      createdAt: m.createdAt.toISOString(),
+    })),
+    ...captureRows.map((c) => ({
+      type: 'capture' as const,
+      id: c.id,
+      projectId: c.projectId,
+      projectName: projectMap.get(c.projectId)?.name ?? c.projectId,
+      sessionId: c.sessionId,
+      kind: c.eventType,
+      text: c.content,
+      filePath: c.filePath,
+      source: c.source,
+      createdAt: c.createdAt.toISOString(),
+    })),
+  ];
+
+  combined.sort((a, b) => {
+    const diff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    if (diff !== 0) return diff;
+    if (a.type !== b.type) return a.type === 'memory_entry' ? -1 : 1;
+    return 0;
+  });
+
+  return {
+    query: rawQuery,
+    ...(input.project?.trim() ? { project: input.project.trim() } : {}),
+    matches: combined.slice(0, 25),
+  };
+}
+
+export async function listProjectsStatusForAgent(userId: string) {
+  const summaries = await getProjectStatusSummaries(userId);
+  return {
+    projects: summaries.map((p) => ({
+      projectId: p.id,
+      name: p.name,
+      repoUrl: p.repoUrl,
+      localPathHint: p.localPathHint,
+      whereYouStopped: p.whereYouStopped,
+      whereYouStoppedAt: p.whereYouStoppedAt,
+      lastChange: p.lastChange,
+      nextStep: p.nextStep,
+      lastSource: p.lastSource,
+      lastActivityAt: p.lastActivityAt,
+      captureCount: p.captureCount,
+    })),
   };
 }
 
@@ -575,6 +1170,9 @@ export async function saveContextUpdateForAgent(input: {
     const sequence = project.nextCheckpointSeq;
     const checkpointId = `CHK-${String(sequence).padStart(2, '0')}`;
     const now = new Date();
+    const safeSummary = redactSecrets(input.summary);
+    const safeDetails = input.details ? redactSecrets(input.details) : null;
+    const safeUnfinished = input.unfinishedNotes ? redactSecrets(input.unfinishedNotes) : null;
 
     const [inserted] = await tx
       .insert(contextUpdates)
@@ -584,9 +1182,9 @@ export async function saveContextUpdateForAgent(input: {
         projectId: project.id,
         taskId: input.taskId ?? null,
         kind: input.kind,
-        summary: input.summary,
-        details: input.details ?? null,
-        unfinishedNotes: input.unfinishedNotes ?? null,
+        summary: safeSummary,
+        details: safeDetails,
+        unfinishedNotes: safeUnfinished,
         suggestedTaskStatus: input.suggestedTaskStatus ?? null,
         outcome: 'committed',
         checkpointId,
@@ -600,7 +1198,7 @@ export async function saveContextUpdateForAgent(input: {
       sequence,
       updateId: input.updateId,
       kind: input.kind,
-      summary: input.summary,
+      summary: safeSummary,
       confirmedAt: now.toISOString(),
       taskId: input.taskId,
     };
@@ -617,14 +1215,14 @@ export async function saveContextUpdateForAgent(input: {
     if (targetTask) {
       const nextNotes = [...targetTask.contextNotes];
       nextNotes.push(
-        input.details ? `[${input.kind}] ${input.summary} — ${input.details}` : `[${input.kind}] ${input.summary}`
+        safeDetails ? `[${input.kind}] ${safeSummary} — ${safeDetails}` : `[${input.kind}] ${safeSummary}`
       );
       if (input.suggestedTaskStatus) {
         nextNotes.push(`[suggested_status:${input.suggestedTaskStatus}]`);
       }
       const nextUnfinished = [...targetTask.unfinishedNotes];
-      if (input.unfinishedNotes) {
-        nextUnfinished.push(input.unfinishedNotes);
+      if (safeUnfinished) {
+        nextUnfinished.push(safeUnfinished);
       }
 
       await tx

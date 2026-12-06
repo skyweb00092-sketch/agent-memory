@@ -368,17 +368,62 @@ describe('Clerk OAuth 2.1 MCP Server & Metadata Discovery', () => {
       authOptions: {
         resourceUrl: RESOURCE_URL,
         requiredScopes: ['profile'],
+        discoverable: false,
         clerkClient: createTestClerkClient(tokens) as never,
       },
     });
 
-    // 1. Authenticated retrieval
+    // 0. Before any captures exist, get_task_context returns empty state (no sample project)
+    const emptyCtxRes = await handlers.POST(makeMcpCallRequest('get_task_context', {}, validToken));
+    expect(emptyCtxRes.status).toBe(200);
+    const emptyParsed = await parseMcpToolJson(emptyCtxRes);
+    expect(emptyParsed.data.project).toBeNull();
+
+    // Seed a real project via handleCapturePost / ingestCaptureBatch
+    const { ingestCaptureBatch } = await import('@/lib/workspace');
+    const seeded = await ingestCaptureBatch(testUserId, {
+      source: 'claude_code',
+      sessionId: `oauth-sess-${testUserId}`,
+      sessionEnded: true,
+      project: {
+        repoUrl: `https://github.com/test/oauth-project-${testUserId}.git`,
+      },
+      events: [
+        {
+          eventType: 'file_edit',
+          filePath: 'lib/mcp.ts',
+          content: 'Edited lib/mcp.ts during OAuth verification',
+          dedupeKey: `oauth-edit-${testUserId}`,
+        },
+        {
+          eventType: 'commit',
+          content: 'commit 1234567: Enable auto-capture OAuth checks',
+          dedupeKey: `oauth-commit-${testUserId}`,
+        },
+      ],
+    });
+
+    // 1. Authenticated retrieval returns project + whereYouStopped summary
     const ctxRes = await handlers.POST(makeMcpCallRequest('get_task_context', {}, validToken));
     expect(ctxRes.status).toBe(200);
     const ctxParsed = await parseMcpToolJson(ctxRes);
     expect(ctxParsed.isError).toBe(false);
-    expect(ctxParsed.data.project.name).toBe('Agent Memory Core');
+    expect(ctxParsed.data.project.id).toBe(seeded.projectId);
+    expect(ctxParsed.data.whereYouStopped.text).toContain('lib/mcp.ts');
     const projectId = ctxParsed.data.project.id as string;
+
+    // 1b. list_projects_status & search_memory tools return project and captured file edit
+    const listRes = await handlers.POST(makeMcpCallRequest('list_projects_status', {}, validToken));
+    expect(listRes.status).toBe(200);
+    const listParsed = await parseMcpToolJson(listRes);
+    expect(listParsed.data.projects[0].whereYouStopped).toContain('lib/mcp.ts');
+
+    const searchRes = await handlers.POST(
+      makeMcpCallRequest('search_memory', { query: 'auto-capture' }, validToken)
+    );
+    expect(searchRes.status).toBe(200);
+    const searchParsed = await parseMcpToolJson(searchRes);
+    expect(searchParsed.data.matches.length).toBeGreaterThan(0);
 
     // Track created connection ID for cleanup
     const [conn] = await db

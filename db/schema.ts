@@ -1,4 +1,5 @@
 import {
+  index,
   integer,
   jsonb,
   pgTable,
@@ -18,16 +19,22 @@ export interface ConfirmedCheckpointData {
   taskId?: string;
 }
 
-export const projects = pgTable('projects', {
-  id: text('id').primaryKey(),
-  userId: text('user_id').notNull(),
-  name: text('name').notNull(),
-  summary: text('summary').notNull(),
-  lastConfirmedCheckpoint: jsonb('last_confirmed_checkpoint').$type<ConfirmedCheckpointData | null>(),
-  nextCheckpointSeq: integer('next_checkpoint_seq').notNull().default(1),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const projects = pgTable(
+  'projects',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    name: text('name').notNull(),
+    summary: text('summary').notNull(),
+    repoUrl: text('repo_url'),
+    localPathHint: text('local_path_hint'),
+    lastConfirmedCheckpoint: jsonb('last_confirmed_checkpoint').$type<ConfirmedCheckpointData | null>(),
+    nextCheckpointSeq: integer('next_checkpoint_seq').notNull().default(1),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('projects_user_repo_idx').on(table.userId, table.repoUrl)]
+);
 
 export const tasks = pgTable('tasks', {
   id: text('id').primaryKey(),
@@ -86,12 +93,108 @@ export const agentConnections = pgTable('agent_connections', {
  * Stores ONLY requestId, allowlisted operation, opaque connectionId, safe status,
  * durationMs, and retentionNote — never user context, payloads, or work logs.
  */
-export const diagnosticLogs = pgTable('diagnostic_logs', {
-  requestId: text('request_id').primaryKey(),
-  timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
-  operation: text('operation').notNull(),
-  connectionId: text('connection_id').notNull(),
-  status: text('status').notNull(),
-  durationMs: integer('duration_ms').notNull(),
-  retentionNote: text('retention_note').notNull().default('mvp-14d-routine-60d-reported'),
-});
+export const diagnosticLogs = pgTable(
+  'diagnostic_logs',
+  {
+    requestId: text('request_id').primaryKey(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+    operation: text('operation').notNull(),
+    connectionId: text('connection_id').notNull(),
+    status: text('status').notNull(),
+    durationMs: integer('duration_ms').notNull(),
+    retentionNote: text('retention_note').notNull().default('mvp-14d-routine-60d-reported'),
+  },
+  (table) => [
+    index('diagnostic_logs_conn_op_ts_idx').on(
+      table.connectionId,
+      table.operation,
+      table.timestamp
+    ),
+  ]
+);
+
+export type CaptureSource = 'claude_code' | 'codex' | 'git' | 'manual';
+export type CaptureEventType =
+  | 'prompt'
+  | 'tool_use'
+  | 'file_edit'
+  | 'command'
+  | 'error'
+  | 'commit'
+  | 'session_end'
+  | 'note';
+export type SessionStatus = 'active' | 'idle' | 'ended';
+
+export const sessions = pgTable(
+  'sessions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    source: text('source').$type<CaptureSource>().notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    lastEventAt: timestamp('last_event_at', { withTimezone: true }).notNull().defaultNow(),
+    status: text('status').$type<SessionStatus>().notNull().default('active'),
+  },
+  (table) => [
+    index('sessions_user_status_last_idx').on(table.userId, table.status, table.lastEventAt),
+    index('sessions_user_project_last_idx').on(table.userId, table.projectId, table.lastEventAt),
+  ]
+);
+
+export const captures = pgTable(
+  'captures',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    source: text('source').$type<CaptureSource>().notNull(),
+    eventType: text('event_type').$type<CaptureEventType>().notNull(),
+    content: text('content').notNull(),
+    filePath: text('file_path'),
+    importance: integer('importance').notNull().default(50),
+    dedupeKey: text('dedupe_key').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('captures_dedupe_key_uidx').on(table.dedupeKey),
+    index('captures_user_project_created_idx').on(table.userId, table.projectId, table.createdAt),
+    index('captures_session_created_idx').on(table.sessionId, table.createdAt),
+  ]
+);
+
+export const memoryEntries = pgTable(
+  'memory_entries',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').references(() => sessions.id, { onDelete: 'set null' }),
+    kind: text('kind').notNull().default('where_you_stopped'),
+    text: text('text').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('memory_entries_user_session_kind_uidx').on(
+      table.userId,
+      table.sessionId,
+      table.kind
+    ),
+    index('memory_entries_user_project_created_idx').on(
+      table.userId,
+      table.projectId,
+      table.createdAt
+    ),
+  ]
+);
+

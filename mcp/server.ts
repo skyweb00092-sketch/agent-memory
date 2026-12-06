@@ -21,9 +21,12 @@ import {
 import {
   authenticateAgentHeader,
   checkUpdateStatusForAgent,
+  createTaskForUser,
   ensureOAuthConnectionActive,
+  listProjectsStatusForAgent,
   retrieveContextForAgent,
   saveContextUpdateForAgent,
+  searchMemoryForAgent,
   WorkspaceForbiddenError,
   WorkspaceNotFoundError,
 } from '../lib/workspace';
@@ -258,6 +261,106 @@ export class NeonWorkspaceMcpServer {
             userId: ctx.userId,
             updateId: args.updateId,
           });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'suggest_task',
+      {
+        title: 'Suggest Task',
+        description:
+          'Suggest a new task in the workspace (saved as pending_approval so the user retains control over planning).',
+        inputSchema: {
+          projectId: z.string().min(1),
+          title: z.string().min(1),
+          priority: z.enum(['urgent', 'high', 'medium', 'low']).optional(),
+          initialNote: z.string().optional(),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const created = await createTaskForUser(ctx.userId, {
+            projectId: args.projectId,
+            title: args.title,
+            priority: args.priority,
+            initialNote: args.initialNote,
+            approvalStatus: 'pending_approval',
+          });
+          ctx.statusOverride = 'ok';
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    status: 'suggested',
+                    task: {
+                      id: created.id,
+                      identifier: created.identifier,
+                      title: created.title,
+                      approvalStatus: created.approvalStatus,
+                    },
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'search_memory',
+      {
+        title: 'Search Memory',
+        description:
+          'Search across automatic captures and "Where you stopped" summaries for the signed-in user using Postgres full-text search, newest matches first.',
+        inputSchema: {
+          query: z.string().min(1),
+          project: z.string().optional(),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await searchMemoryForAgent({
+            userId: ctx.userId,
+            query: args.query,
+            project: args.project,
+          });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'list_projects_status',
+      {
+        title: 'List Projects Status',
+        description:
+          'List every project for the signed-in user with its latest "Where you stopped" summary and last activity timestamp, newest activity first.',
+        inputSchema: {},
+      },
+      async () => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await listProjectsStatusForAgent(ctx.userId);
           ctx.statusOverride = 'ok';
           return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
         } catch (err) {
