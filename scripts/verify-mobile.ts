@@ -279,6 +279,7 @@ async function main() {
         projectName: `mob-c06-${tempUserId}`,
         events: fx,
       });
+      await drainAllConsumers(ingest.project.id);
       const leakCheck = await db.execute(sql`
         SELECT COUNT(*)::int AS leaks FROM session_events
         WHERE project_id = ${ingest.project.id}
