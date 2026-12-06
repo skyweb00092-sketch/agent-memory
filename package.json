@@ -7,10 +7,18 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "vitest run",
+    "test": "tsx scripts/check-test-db.ts && vitest run",
     "db:push": "drizzle-kit push",
-    "mcp": "tsx --env-file=.env.local mcp/server.ts",
-    "verify:e2e": "tsx --env-file=.env.local scripts/verify-e2e.ts"
+    "db:migrate:test": "tsx scripts/db-migrate-test.ts",
+    "sim:session": "tsx scripts/simulate-session.ts",
+    "sim:parallel-create": "tsx scripts/sim-parallel-create.ts",
+    "consumers:drain": "tsx scripts/consumers-drain.ts",
+    "mcp:call": "tsx scripts/mcp-call.ts",
+    "retention:run": "tsx scripts/retention-run.ts",
+    "eval:recall": "tsx scripts/eval-recall.ts",
+    "verify:mobile": "tsx scripts/verify-mobile.ts",
+    "mcp": "tsx --env-file=.env.memory-v2-test mcp/server.ts",
+    "verify:e2e": "tsx scripts/verify-e2e.ts"
   },
   "dependencies": {
     "@clerk/mcp-tools": "^1.0.0",
@@ -31,6 +39,7 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
+    "agent-memory-collector": "file:./collector",
     "@types/node": "^22.20.7",
     "@types/pg": "^8.23.1",
     "@types/react": "^19",

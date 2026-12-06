@@ -1,0 +1,4 @@
+{"type":"task_change","sessionId":"fx-setup-0","sourceTool":"dashboard","idempotencyKey":"fx-agy-setup-am1","occurredAt":"2026-12-06T00:00:00.000Z","payload":{"action":"create","identifier":"AM-1","title":"Build shared event bus","priority":"high","actorType":"human"}}
+{"type":"file_edit","sessionId":"fx-agy-1","sourceTool":"antigravity","modelName":"gemini-3-pro","idempotencyKey":"fx-agy-edit-a","occurredAt":"2026-12-06T00:01:00.000Z","payload":{"file":"src/a.ts"}}
+{"type":"file_edit","sessionId":"fx-agy-1","sourceTool":"antigravity","modelName":"gemini-3-pro","idempotencyKey":"fx-agy-edit-b","occurredAt":"2026-12-06T00:02:00.000Z","payload":{"file":"src/b.ts"}}
+{"type":"task_change","sessionId":"fx-agy-1","sourceTool":"mcp","modelName":"gemini-3-pro","idempotencyKey":"fx-agy-done-am1","occurredAt":"2026-12-06T00:03:00.000Z","payload":{"action":"update_state","identifier":"AM-1","state":"Done","actorType":"ai"}}

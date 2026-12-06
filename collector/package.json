@@ -1,0 +1,20 @@
+{
+  "name": "agent-memory-collector",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Headless devbox collector CLI (amc) for Agent Memory",
+  "main": "./dist/cli.js",
+  "bin": {
+    "amc": "./dist/cli.js",
+    "agent-memory-collector": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5",
+    "vitest": "^5.1.2"
+  }
+}

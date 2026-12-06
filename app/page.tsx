@@ -12,38 +12,106 @@ async function AuthenticatedWorkspace() {
 
   const raw = await getWorkspaceSnapshot(userId);
   const payload: WorkspacePayload = {
-    activeProject: {
-      id: raw.activeProject.id,
-      name: raw.activeProject.name,
-      summary: raw.activeProject.summary,
-      lastConfirmedCheckpoint: raw.activeProject.lastConfirmedCheckpoint ?? null,
-      nextCheckpointSeq: raw.activeProject.nextCheckpointSeq,
-    },
+    projects: raw.projects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      summary: p.summary,
+      whereYouStopped: p.whereYouStopped,
+      taskPrefix: p.taskPrefix,
+      repoUrl: p.repoUrl,
+      defaultBranch: p.defaultBranch,
+      captureEnabled: p.captureEnabled,
+      aiExtractorEnabled: p.aiExtractorEnabled,
+      captureSubagents: p.captureSubagents,
+      maxSeq: p.maxSeq,
+      pipelineLag: p.pipelineLag,
+      lastConfirmedCheckpoint: p.lastConfirmedCheckpoint ?? null,
+      nextCheckpointSeq: p.nextCheckpointSeq,
+      updatedAt: p.updatedAt.toISOString(),
+    })),
+    activeProject: raw.activeProject
+      ? {
+          id: raw.activeProject.id,
+          name: raw.activeProject.name,
+          summary: raw.activeProject.summary,
+          whereYouStopped: raw.activeProject.whereYouStopped,
+          taskPrefix: raw.activeProject.taskPrefix,
+          repoUrl: raw.activeProject.repoUrl,
+          defaultBranch: raw.activeProject.defaultBranch,
+          captureEnabled: raw.activeProject.captureEnabled,
+          aiExtractorEnabled: raw.activeProject.aiExtractorEnabled,
+          captureSubagents: raw.activeProject.captureSubagents,
+          maxSeq:
+            raw.projects.find((p) => p.id === raw.activeProject?.id)?.maxSeq ?? 0,
+          pipelineLag:
+            raw.projects.find((p) => p.id === raw.activeProject?.id)?.pipelineLag ?? 0,
+          lastConfirmedCheckpoint: raw.activeProject.lastConfirmedCheckpoint ?? null,
+          nextCheckpointSeq: raw.activeProject.nextCheckpointSeq,
+          updatedAt: raw.activeProject.updatedAt.toISOString(),
+          nextTask: raw.activeProject.nextTask,
+        }
+      : null,
+    workflowStates: raw.workflowStates.map((s) => ({
+      id: s.id,
+      name: s.name,
+      category: s.category,
+      position: s.position,
+    })),
     tasks: raw.tasks.map((t) => ({
       id: t.id,
       projectId: t.projectId,
       identifier: t.identifier,
       title: t.title,
+      description: t.description,
       status: t.status,
       priority: t.priority,
+      workflowStateId: t.workflowStateId,
+      approvalStatus: t.approvalStatus,
       contextNotes: t.contextNotes,
       unfinishedNotes: t.unfinishedNotes,
-      approvalStatus: t.approvalStatus,
+      completedAt: t.completedAt ? t.completedAt.toISOString() : null,
       updatedAt: t.updatedAt.toISOString(),
     })),
-    recentUpdates: raw.recentUpdates.map((u) => ({
-      id: u.id,
-      updateId: u.updateId,
-      projectId: u.projectId,
-      taskId: u.taskId,
-      kind: u.kind,
-      summary: u.summary,
-      details: u.details,
-      unfinishedNotes: u.unfinishedNotes,
-      checkpointId: u.checkpointId,
-      sequence: u.sequence,
-      savedAt: u.savedAt.toISOString(),
+    taskActivity: raw.taskActivity.map((a) => ({
+      id: a.id,
+      taskId: a.taskId,
+      field: a.field,
+      oldValue: a.oldValue,
+      newValue: a.newValue,
+      actorType: a.actorType,
+      actorName: a.actorName,
+      sourceTool: a.sourceTool,
+      sourceEventId: a.sourceEventId,
+      createdAt: a.createdAt.toISOString(),
     })),
+    memories: raw.memories.map((m) => ({
+      id: m.id,
+      kind: m.kind,
+      text: m.text,
+      version: m.version,
+      parentMemoryId: m.parentMemoryId,
+      rootMemoryId: m.rootMemoryId,
+      isLatest: m.isLatest,
+      isStatic: m.isStatic,
+      sourceCount: m.sourceCount,
+      needsReview: m.needsReview,
+      forgetReason: m.forgetReason,
+      occurredAt: m.occurredAt.toISOString(),
+    })),
+    profile: raw.profile
+      ? { static: raw.profile.static, dynamic: raw.profile.dynamic }
+      : null,
+    recentEvents: raw.recentEvents.map((ev) => ({
+      id: ev.id,
+      seq: Number(ev.seq),
+      sessionId: ev.sessionId,
+      sourceTool: ev.sourceTool,
+      type: ev.type,
+      modelName: ev.modelName,
+      payload: ev.payload,
+      occurredAt: ev.occurredAt.toISOString(),
+    })),
+    redactionAudit: raw.redactionAudit,
     connections: raw.connections.map((c) => ({
       connectionId: c.connectionId,
       userId: c.userId,
@@ -52,6 +120,22 @@ async function AuthenticatedWorkspace() {
       createdAt: c.createdAt.toISOString(),
       revokedAt: c.revokedAt ? c.revokedAt.toISOString() : null,
     })),
+    captureTokens: raw.captureTokens.map((t) => ({
+      id: t.id,
+      connectionId: t.connectionId,
+      tokenLast4: t.tokenLast4,
+      scopes: t.scopes,
+      deviceId: t.deviceId,
+      createdAt: t.createdAt.toISOString(),
+      lastUsedAt: t.lastUsedAt ? t.lastUsedAt.toISOString() : null,
+      revokedAt: t.revokedAt ? t.revokedAt.toISOString() : null,
+    })),
+    devices: raw.devices.map((d) => ({
+      id: d.id,
+      name: d.name,
+      platform: d.platform,
+      lastSeenAt: d.lastSeenAt.toISOString(),
+    })),
     diagnostics: raw.diagnostics.map((d) => ({
       requestId: d.requestId,
       timestamp: d.timestamp.toISOString(),
@@ -59,7 +143,6 @@ async function AuthenticatedWorkspace() {
       connectionId: d.connectionId,
       status: d.status,
       durationMs: d.durationMs,
-      retentionNote: d.retentionNote,
     })),
     checkpointDisclaimer: raw.checkpointDisclaimer,
   };
@@ -69,50 +152,53 @@ async function AuthenticatedWorkspace() {
 
 export default function HomePage() {
   return (
-    <Suspense
-      fallback={
-        <div className="flex min-h-screen items-center justify-center bg-[#f1f1f1] text-[16px] tracking-[0.02em] text-[#555555]">
-          Loading workspace...
-        </div>
-      }
-    >
+    <Suspense fallback={<div className="min-h-screen bg-[#ffffff]" />}>
       <Show when="signed-out">
-        <div className="min-h-screen bg-[#f1f1f1] text-[#000000]">
-          <header className="mx-auto flex w-full max-w-[999px] items-center justify-between px-[17.78px] py-[24px]">
-            <div className="flex items-center gap-[8px]">
-              <span
-                className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] text-[12px] tracking-[0.01em] text-white"
-                style={{ background: 'linear-gradient(90deg, #8300e9, #b154f9)' }}
-              >
-                AM
-              </span>
-              <span className="text-[20px] leading-[26px] text-[#000000]">Agent Memory</span>
+        <div className="min-h-screen bg-[#ffffff] text-[#000000]">
+          <header className="border-b border-[#e6e6e6] px-6 py-4">
+            <div className="mx-auto flex max-w-[1000px] items-center justify-between">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-[#000000] text-[13px] font-semibold text-[#ffffff]">
+                  AM
+                </span>
+                <span className="text-[18px] tracking-[-0.01em] text-[#000000]">
+                  Agent Memory
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <SignInButton mode="modal">
+                  <button
+                    type="button"
+                    className="inline-flex h-10 items-center rounded-[12px] px-4 text-[14px] text-[#000000] transition-colors hover:bg-[#e6e6e6]"
+                  >
+                    Sign in
+                  </button>
+                </SignInButton>
+                <SignUpButton mode="modal">
+                  <button
+                    type="button"
+                    className="inline-flex h-10 items-center rounded-[12px] bg-[#000000] px-4 text-[14px] text-[#ffffff] transition-colors hover:bg-[#2e2e2e]"
+                  >
+                    Start workspace
+                  </button>
+                </SignUpButton>
+              </div>
             </div>
-
-            <SignInButton mode="modal">
-              <button
-                type="button"
-                className="inline-flex h-12 items-center rounded-[14px] border border-[#b154f9] bg-transparent px-4 text-[16px] tracking-[0.01em] text-[#000000] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#b154f9]/10"
-              >
-                Sign in
-              </button>
-            </SignInButton>
           </header>
 
-          <main className="mx-auto flex w-full max-w-[999px] flex-col gap-[30px] px-[17.78px] pt-[32px] pb-[64px]">
-            <section className="max-w-[740px]">
-              <h1 className="text-[44.4444px] sm:text-[56.8889px] leading-[1.1] tracking-[-0.01em] text-[#000000]">
-                Keep agent memory reliable across every session.
+          <main className="mx-auto max-w-[1000px] px-6 py-[72px] sm:py-[96px]">
+            <section className="pb-[48px]">
+              <h1 className="max-w-[780px] text-[40px] sm:text-[54px] leading-[1.1] tracking-[-0.025em] text-[#000000]">
+                Automatic capture, shared memory, and an AI-updated board.
               </h1>
-              <p className="mt-[24px] max-w-[600px] text-[20px] leading-[34px] tracking-[0.02em] text-[#111111]">
-                Your workspace context should persist cleanly, not vanish when an agent stops
-                mid-run.
+              <p className="mt-[24px] max-w-[600px] text-[18px] leading-[30px] text-[#111111]">
+                Built for headless cloud devboxes running Antigravity and Codex. Zero manual save calls required.
               </p>
               <div className="mt-[30px] flex flex-wrap items-center gap-[16px]">
                 <SignUpButton mode="modal">
                   <button
                     type="button"
-                    className="inline-flex h-12 items-center rounded-[14px] bg-[#b154f9] px-5 text-[16px] tracking-[0.01em] text-[#ffffff] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#8d31d3]"
+                    className="inline-flex h-12 items-center rounded-[14px] bg-[#b154f9] px-5 text-[16px] text-[#ffffff] hover:bg-[#8d31d3]"
                   >
                     Get started
                   </button>
@@ -120,49 +206,11 @@ export default function HomePage() {
                 <SignInButton mode="modal">
                   <button
                     type="button"
-                    className="inline-flex h-12 items-center rounded-[14px] bg-[#000000] px-5 text-[16px] tracking-[0.01em] text-[#ffffff] transition-colors duration-300 ease-[cubic-bezier(0.25,0.46,0.45,0.94)] hover:bg-[#2e2e2e]"
+                    className="inline-flex h-12 items-center rounded-[14px] bg-[#000000] px-5 text-[16px] text-[#ffffff] hover:bg-[#2e2e2e]"
                   >
                     Open workspace
                   </button>
                 </SignInButton>
-              </div>
-            </section>
-
-            <section className="grid grid-cols-1 gap-[16px] sm:grid-cols-3 pt-[16px]">
-              <div className="rounded-[14px] bg-[#ffffff] p-[24px] transition-colors duration-200 hover:bg-[#e6e6e6]">
-                <span className="rounded-full bg-[#99e1f4] px-3 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] text-[#03363d]">
-                  Neon Postgres
-                </span>
-                <h2 className="mt-[16px] text-[20px] leading-[26px] text-[#000000]">
-                  Atomic checkpoints
-                </h2>
-                <p className="mt-[8px] text-[16px] leading-[20.8px] tracking-[0.02em] text-[#2e2e2e]">
-                  Every milestone update commits with duplicate protection and status lookup.
-                </p>
-              </div>
-
-              <div className="rounded-[14px] bg-[#ffffff] p-[24px] transition-colors duration-200 hover:bg-[#e6e6e6]">
-                <span className="rounded-full bg-[#f0ddff] px-3 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] text-[#2a0050]">
-                  Clerk Auth
-                </span>
-                <h2 className="mt-[16px] text-[20px] leading-[26px] text-[#000000]">
-                  Revocable connections
-                </h2>
-                <p className="mt-[8px] text-[16px] leading-[20.8px] tracking-[0.02em] text-[#2e2e2e]">
-                  Connect coding agents without copyable keys and disconnect any client anytime.
-                </p>
-              </div>
-
-              <div className="rounded-[14px] bg-[#ffffff] p-[24px] transition-colors duration-200 hover:bg-[#e6e6e6]">
-                <span className="rounded-full bg-[#e1e1e1] px-3 py-1 text-[12px] leading-[15.6px] tracking-[0.01em] text-[#171717]">
-                  Diagnostics
-                </span>
-                <h2 className="mt-[16px] text-[20px] leading-[26px] text-[#000000]">
-                  Zero payload logs
-                </h2>
-                <p className="mt-[8px] text-[16px] leading-[20.8px] tracking-[0.02em] text-[#2e2e2e]">
-                  Server diagnostics record request IDs and status codes without storing user data.
-                </p>
               </div>
             </section>
           </main>

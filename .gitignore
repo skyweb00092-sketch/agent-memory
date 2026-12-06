@@ -40,3 +40,7 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 .neon
+/collector/dist/
+/collector/node_modules/
+/.agent-memory/
+am_probe*.txt

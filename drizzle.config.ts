@@ -1,7 +1,7 @@
-import { config } from 'dotenv';
 import { defineConfig } from 'drizzle-kit';
+import { assertTestDatabaseGuard } from './lib/dbGuard';
 
-config({ path: '.env.local' });
+assertTestDatabaseGuard();
 
 const migrationUrl = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL;
 if (!migrationUrl) {

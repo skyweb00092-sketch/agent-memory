@@ -1,0 +1,3 @@
+{"type":"session_start","sessionId":"fx-cursor-1","sourceTool":"cursor","idempotencyKey":"fx-cur-1","occurredAt":"2026-12-06T02:05:00.000Z","payload":{"content":"Start Cursor composer session"}}
+{"type":"file_edit","sessionId":"fx-cursor-1","sourceTool":"cursor","idempotencyKey":"fx-cur-2","occurredAt":"2026-12-06T02:06:00.000Z","payload":{"file":"src/cursor-widget.tsx"}}
+{"type":"session_end","sessionId":"fx-cursor-1","sourceTool":"cursor","idempotencyKey":"fx-cur-3","occurredAt":"2026-12-06T02:07:00.000Z","endReason":"stop","payload":{}}

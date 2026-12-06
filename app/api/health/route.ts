@@ -7,13 +7,19 @@ export async function GET() {
     const start = performance.now();
     await db.execute(sql`SELECT 1`);
     const latencyMs = Math.round(performance.now() - start);
+    const branch = process.env.NEON_BRANCH ?? 'unknown';
 
     return NextResponse.json({
       ok: true,
+      database: {
+        status: 'connected',
+        branch,
+        latencyMs,
+      },
       services: {
         postgres: {
           status: 'connected',
-          branch: process.env.NEON_BRANCH ?? 'unknown',
+          branch,
           latencyMs,
         },
         clerk: {

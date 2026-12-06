@@ -1,0 +1,8 @@
+{"type":"session_start","sessionId":"fx-life-base","sourceTool":"antigravity","idempotencyKey":"fx-life-1","relativeMinutesAgo":30,"payload":{"content":"Base session start"}}
+{"type":"session_start","sessionId":"fx-life-resume","parentSessionId":"fx-life-base","sourceTool":"antigravity","idempotencyKey":"fx-life-2","relativeMinutesAgo":25,"payload":{"source":"resume","content":"Resumed session"}}
+{"type":"session_start","sessionId":"fx-life-fork","parentSessionId":"fx-life-base","sourceTool":"antigravity","idempotencyKey":"fx-life-3","relativeMinutesAgo":24,"payload":{"source":"fork","content":"Forked session"}}
+{"type":"compaction","sessionId":"fx-life-compact","sourceTool":"antigravity","idempotencyKey":"fx-life-4","relativeMinutesAgo":20,"payload":{"content":"Compacted earlier context"}}
+{"type":"prompt","sessionId":"fx-life-idle","sourceTool":"antigravity","idempotencyKey":"fx-life-5","relativeMinutesAgo":1,"payload":{"content":"Started work right before idle clock skew"}}
+{"type":"prompt","sessionId":"fx-life-crash","sourceTool":"antigravity","idempotencyKey":"fx-life-6","relativeMinutesAgo":150,"payload":{"content":"Process killed unexpectedly before Stop"}}
+{"type":"file_edit","sessionId":"fx-life-subchild","parentSessionId":"fx-life-base","isSubagent":true,"subagentType":"research","sourceTool":"antigravity","idempotencyKey":"fx-life-7","relativeMinutesAgo":2,"payload":{"file":"subagent_only_hidden.ts"}}
+{"type":"file_edit","sessionId":"fx-life-parallel","sourceTool":"codex","idempotencyKey":"fx-life-8","relativeMinutesAgo":0,"payload":{"file":"main_app.ts"}}

@@ -6,7 +6,8 @@ import { db, getPool } from '../db';
 import { agentConnections, diagnosticLogs, projects } from '../db/schema';
 import {
   authorizeAgentConnection,
-  ensureDefaultWorkspaceForUser,
+  createProjectForUser,
+  createTaskViaBus,
   revokeAgentConnection,
 } from '../lib/workspace';
 import { NeonWorkspaceMcpServer } from '../mcp/server';
@@ -80,7 +81,13 @@ async function main() {
 
     console.log('3. Verifying live Neon Postgres + MCP server end-to-end...');
     const mcpUrl = await mcpServer.start();
-    const project = await ensureDefaultWorkspaceForUser(testUserId);
+    const project = await createProjectForUser(testUserId, { name: 'e2e-project' });
+    await createTaskViaBus(testUserId, {
+      projectId: project.id,
+      title: 'E2E initial task',
+      actorType: 'human',
+      sourceTool: 'dashboard',
+    });
     const { connection, internalSessionToken } = await authorizeAgentConnection(
       testUserId,
       'e2e-mcp-verifier'

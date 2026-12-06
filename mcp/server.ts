@@ -12,18 +12,28 @@ import {
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { recordDiagnosticEvent, type DiagnosticStatus } from '../lib/diagnostics';
+import { authenticateCaptureBearer } from '../lib/authToken';
+import {
+  recordDiagnosticEvent,
+  sanitizeOperation,
+  type DiagnosticOperation,
+  type DiagnosticStatus,
+} from '../lib/diagnostics';
 import {
   deriveProtectedResourceMetadataUrl,
   resolveClerkIssuerUrl,
   resolveMcpResourceUrl,
 } from '../lib/mcp';
 import {
-  authenticateAgentHeader,
   checkUpdateStatusForAgent,
+  createTaskViaBus,
   ensureOAuthConnectionActive,
+  listProjectsStatusForAgent,
   retrieveContextForAgent,
   saveContextUpdateForAgent,
+  searchMemoryForAgent,
+  updateTaskStateViaBus,
+  whereDidIStopForAgent,
   WorkspaceForbiddenError,
   WorkspaceNotFoundError,
 } from '../lib/workspace';
@@ -61,15 +71,15 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
-function extractSafeOperation(parsedBody: unknown): string {
+function extractSafeOperation(parsedBody: unknown): DiagnosticOperation {
   if (!parsedBody || typeof parsedBody !== 'object') return 'mcp:other';
   const msg = parsedBody as { method?: unknown; params?: { name?: unknown } };
   if (typeof msg.method !== 'string') return 'mcp:other';
   if (msg.method === 'tools/call') {
     const toolName = typeof msg.params?.name === 'string' ? msg.params.name : 'unknown';
-    return `mcp:tools/call:${toolName}`;
+    return sanitizeOperation(`mcp:tools/call:${toolName}`);
   }
-  return `mcp:${msg.method}`;
+  return sanitizeOperation(`mcp:${msg.method}`);
 }
 
 export class NeonWorkspaceMcpServer {
@@ -105,13 +115,17 @@ export class NeonWorkspaceMcpServer {
       return { ok: false, reason: 'unauthorized' };
     }
 
-    // Preserve existing local agent_connections token auth for direct/E2E tests.
-    const localAuth = await authenticateAgentHeader(authHeader);
+    // Preserve existing local agent_connections / devbox capture_tokens Bearer auth.
+    const localAuth = await authenticateCaptureBearer(authHeader, 'mcp:read');
     if (localAuth.ok) {
       return { ok: true, userId: localAuth.userId, connectionId: localAuth.connectionId };
     }
-    if (localAuth.reason === 'revoked') {
-      return { ok: false, reason: 'revoked', connectionId: localAuth.connectionId };
+    if (localAuth.reason === 'revoked' || localAuth.reason === 'forbidden') {
+      return {
+        ok: false,
+        reason: localAuth.reason,
+        connectionId: localAuth.connectionId,
+      };
     }
 
     // Verify Clerk OAuth 2.1 access tokens (rejecting session tokens and wrong-audience/issuer/expired tokens).
@@ -263,6 +277,136 @@ export class NeonWorkspaceMcpServer {
         } catch (err) {
           return this.mapError(err, ctx);
         }
+      }
+    );
+
+    server.registerTool(
+      'where_did_i_stop',
+      {
+        title: 'Where Did I Stop',
+        description: 'Retrieve rule-based summary, open tasks, next_task, and profile.',
+        inputSchema: { project: z.string().optional() },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await whereDidIStopForAgent({ userId: ctx.userId, project: args.project });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'search_memory',
+      {
+        title: 'Search Memory',
+        description: 'Hybrid FTS + pgvector search across latest project memories.',
+        inputSchema: {
+          query: z.string().min(1),
+          project: z.string().optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const result = await searchMemoryForAgent({
+            userId: ctx.userId,
+            query: args.query,
+            project: args.project,
+            limit: args.limit,
+          });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'create_task',
+      {
+        title: 'Create Task',
+        description: 'Create a board task in Triage via the shared event bus.',
+        inputSchema: {
+          projectId: z.string().min(1),
+          title: z.string().min(1),
+          priority: z.enum(['urgent', 'high', 'medium', 'low']).optional(),
+          initialNote: z.string().optional(),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const created = await createTaskViaBus(ctx.userId, {
+            projectId: args.projectId,
+            title: args.title,
+            priority: args.priority,
+            initialNote: args.initialNote,
+            actorType: 'ai',
+            sourceTool: 'mcp',
+          });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(created, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'update_task',
+      {
+        title: 'Update Task',
+        description: 'Update task state via the shared event bus.',
+        inputSchema: {
+          taskId: z.string().optional(),
+          identifier: z.string().optional(),
+          project: z.string().optional(),
+          state: z.string().min(1),
+        },
+      },
+      async (args) => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        try {
+          const updated = await updateTaskStateViaBus(ctx.userId, {
+            taskId: args.taskId,
+            identifier: args.identifier,
+            projectId: args.project,
+            action: 'update_state',
+            state: args.state,
+            actorType: 'ai',
+            sourceTool: 'mcp',
+          });
+          ctx.statusOverride = 'ok';
+          return { content: [{ type: 'text', text: JSON.stringify(updated, null, 2) }] };
+        } catch (err) {
+          return this.mapError(err, ctx);
+        }
+      }
+    );
+
+    server.registerTool(
+      'list_projects_status',
+      {
+        title: 'List Projects Status',
+        description: 'List projects ordered by recent activity with whereYouStopped summaries.',
+        inputSchema: {},
+      },
+      async () => {
+        const ctx = this.als.getStore();
+        if (!ctx) return this.toolError('INTERNAL_ERROR', 'Missing context', 'internal_error');
+        const projects = await listProjectsStatusForAgent(ctx.userId);
+        ctx.statusOverride = 'ok';
+        return { content: [{ type: 'text', text: JSON.stringify({ projects }, null, 2) }] };
       }
     );
 

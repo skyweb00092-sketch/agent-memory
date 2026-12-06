@@ -1,8 +1,8 @@
 import path from 'node:path';
-import { config } from 'dotenv';
 import { defineConfig } from 'vitest/config';
+import { loadTestEnv } from './lib/dbGuard';
 
-config({ path: '.env.local' });
+loadTestEnv();
 
 export default defineConfig({
   resolve: {
@@ -13,6 +13,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
-    testTimeout: 15000,
+    testTimeout: 20000,
+    hookTimeout: 20000,
   },
 });

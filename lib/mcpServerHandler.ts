@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
   isClerkAuthInfo,
@@ -6,14 +7,20 @@ import {
 } from '@clerk/mcp-tools/next';
 import { createMcpHandler } from 'mcp-handler';
 import { z } from 'zod';
+import { authenticateCaptureBearer } from '@/lib/authToken';
 import { recordDiagnosticEvent, type DiagnosticStatus } from '@/lib/diagnostics';
-import { mcpAuthOptions, resolveClerkIssuerUrl } from '@/lib/mcp';
+import { deriveProtectedResourceMetadataUrl, mcpAuthOptions, resolveClerkIssuerUrl } from '@/lib/mcp';
+import { DailyCapExceededError } from '@/lib/search/hybrid';
 import {
   checkUpdateStatusForAgent,
-  createTaskForUser,
+  createTaskViaBus,
   ensureOAuthConnectionActive,
+  listProjectsStatusForAgent,
   retrieveContextForAgent,
   saveContextUpdateForAgent,
+  searchMemoryForAgent,
+  updateTaskStateViaBus,
+  whereDidIStopForAgent,
   WorkspaceForbiddenError,
   WorkspaceNotFoundError,
 } from '@/lib/workspace';
@@ -25,6 +32,11 @@ export const MCP_CORS_HEADERS = {
     'Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID',
   'Access-Control-Expose-Headers': 'WWW-Authenticate, Mcp-Session-Id',
 } as const;
+
+interface DevboxAuthContext {
+  userId: string;
+  connectionId: string;
+}
 
 function toolError(errorCode: string, message: string) {
   return {
@@ -55,6 +67,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
 
   const expectedIssuerUrl = resolveClerkIssuerUrl();
   const logDiag = options?.recordDiagnostic ?? recordDiagnosticEvent;
+  const devboxAls = new AsyncLocalStorage<DevboxAuthContext>();
 
   async function authorizeToolCall(authInfo: Parameters<typeof isClerkAuthInfo>[0]): Promise<
     | { ok: true; userId: string; connectionId: string }
@@ -66,11 +79,16 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
         connectionId?: string;
       }
   > {
+    const devboxAuth = devboxAls.getStore();
+    if (devboxAuth) {
+      return { ok: true, userId: devboxAuth.userId, connectionId: devboxAuth.connectionId };
+    }
+
     if (!isClerkAuthInfo(authInfo)) {
       return {
         ok: false,
         errorCode: 'UNAUTHORIZED',
-        message: 'Valid Clerk OAuth access token required.',
+        message: 'Valid Clerk OAuth access token or devbox token required.',
         diagStatus: 'unauthorized',
       };
     }
@@ -132,11 +150,253 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
   const mcpHandler = createMcpHandler(
     (server) => {
       server.registerTool(
+        'where_did_i_stop',
+        {
+          title: 'Where Did I Stop',
+          description:
+            'Retrieve the rule-based where-you-stopped summary, open tasks, recommended next_task, and project profile.',
+          inputSchema: z.object({
+            project: z.string().optional(),
+          }),
+        },
+        async (args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:where_did_i_stop',
+              connectionId: auth.connectionId,
+              status: auth.diagStatus,
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          try {
+            const result = await whereDidIStopForAgent({
+              userId: auth.userId,
+              project: args.project,
+            });
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:where_did_i_stop',
+              connectionId: auth.connectionId,
+              status: 'ok',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+          } catch (err) {
+            const status: DiagnosticStatus =
+              err instanceof WorkspaceForbiddenError
+                ? 'forbidden'
+                : err instanceof WorkspaceNotFoundError
+                  ? 'not_found'
+                  : 'internal_error';
+            return toolError(
+              status.toUpperCase(),
+              err instanceof Error ? err.message : 'Failed to retrieve summary'
+            );
+          }
+        }
+      );
+
+      server.registerTool(
+        'search_memory',
+        {
+          title: 'Search Memory',
+          description:
+            'Hybrid Postgres FTS + pgvector search across latest project memories with provenance source_event_ids.',
+          inputSchema: z.object({
+            query: z.string().min(1),
+            project: z.string().optional(),
+            limit: z.number().int().min(1).max(50).optional(),
+          }),
+        },
+        async (args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:search_memory',
+              connectionId: auth.connectionId,
+              status: auth.diagStatus,
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          try {
+            const result = await searchMemoryForAgent({
+              userId: auth.userId,
+              query: args.query,
+              project: args.project,
+              limit: args.limit,
+            });
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:search_memory',
+              connectionId: auth.connectionId,
+              status: 'ok',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+          } catch (err) {
+            if (err instanceof DailyCapExceededError) {
+              return toolError('RATE_LIMITED', err.message);
+            }
+            const status: DiagnosticStatus =
+              err instanceof WorkspaceForbiddenError
+                ? 'forbidden'
+                : err instanceof WorkspaceNotFoundError
+                  ? 'not_found'
+                  : 'internal_error';
+            return toolError(
+              status.toUpperCase(),
+              err instanceof Error ? err.message : 'Failed to search memory'
+            );
+          }
+        }
+      );
+
+      server.registerTool(
+        'create_task',
+        {
+          title: 'Create Task',
+          description:
+            'Create a board task via the shared event bus. AI-created tasks land in Triage for human approval.',
+          inputSchema: z.object({
+            projectId: z.string().min(1),
+            title: z.string().min(1),
+            description: z.string().optional(),
+            priority: z.enum(['urgent', 'high', 'medium', 'low']).optional(),
+            initialNote: z.string().optional(),
+            identifier: z.string().optional(),
+          }),
+        },
+        async (args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          try {
+            const created = await createTaskViaBus(auth.userId, {
+              projectId: args.projectId,
+              title: args.title,
+              description: args.description,
+              priority: args.priority,
+              initialNote: args.initialNote,
+              identifier: args.identifier,
+              actorType: 'ai',
+              sourceTool: 'mcp',
+            });
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:create_task',
+              connectionId: auth.connectionId,
+              status: 'ok',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return { content: [{ type: 'text', text: JSON.stringify(created, null, 2) }] };
+          } catch (err) {
+            return toolError(
+              'INTERNAL_ERROR',
+              err instanceof Error ? err.message : 'Failed to create task'
+            );
+          }
+        }
+      );
+
+      server.registerTool(
+        'update_task',
+        {
+          title: 'Update Task',
+          description:
+            'Transition a task workflow state via the shared event bus (recorded in task_activity).',
+          inputSchema: z.object({
+            taskId: z.string().optional(),
+            identifier: z.string().optional(),
+            project: z.string().optional(),
+            state: z.string().min(1),
+          }),
+        },
+        async (args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          try {
+            const updated = await updateTaskStateViaBus(auth.userId, {
+              taskId: args.taskId,
+              identifier: args.identifier,
+              projectId: args.project,
+              action: 'update_state',
+              state: args.state,
+              actorType: 'ai',
+              sourceTool: 'mcp',
+            });
+            await logDiag({
+              requestId,
+              operation: 'mcp:tools/call:update_task',
+              connectionId: auth.connectionId,
+              status: 'ok',
+              durationMs: performance.now() - startedAt,
+            }).catch(() => undefined);
+            return { content: [{ type: 'text', text: JSON.stringify(updated, null, 2) }] };
+          } catch (err) {
+            const status: DiagnosticStatus =
+              err instanceof WorkspaceNotFoundError ? 'not_found' : 'internal_error';
+            return toolError(
+              status.toUpperCase(),
+              err instanceof Error ? err.message : 'Failed to update task'
+            );
+          }
+        }
+      );
+
+      server.registerTool(
+        'list_projects_status',
+        {
+          title: 'List Projects Status',
+          description:
+            'List all projects with their latest whereYouStopped summary and recommended next_task.',
+          inputSchema: z.object({}),
+        },
+        async (_args, ctx) => {
+          const requestId = randomUUID();
+          const startedAt = performance.now();
+          const auth = await authorizeToolCall(ctx.http?.authInfo);
+          if (!auth.ok) {
+            return toolError(auth.errorCode, auth.message);
+          }
+
+          const projects = await listProjectsStatusForAgent(auth.userId);
+          await logDiag({
+            requestId,
+            operation: 'mcp:tools/call:list_projects_status',
+            connectionId: auth.connectionId,
+            status: 'ok',
+            durationMs: performance.now() - startedAt,
+          }).catch(() => undefined);
+          return { content: [{ type: 'text', text: JSON.stringify({ projects }, null, 2) }] };
+        }
+      );
+
+      server.registerTool(
         'get_task_context',
         {
           title: 'Get Task Context',
           description:
-            'Retrieve project summary, tasks, last confirmed checkpoint, and agent update instructions so a new session can continue work seamlessly.',
+            'Retrieve project summary, whereYouStopped, tasks, last confirmed checkpoint, and agent update instructions.',
           inputSchema: z.object({
             projectId: z.string().optional(),
             taskId: z.string().optional(),
@@ -200,7 +460,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
         {
           title: 'Save Context Update',
           description:
-            'Atomically persist a milestone, task update, unfinished work note, or run_finished signal in Neon Postgres with stable updateId duplicate protection.',
+            'Persist an explicit milestone, task update, or unfinished note to Neon Postgres with idempotency.',
           inputSchema: z.object({
             updateId: z.string().min(1),
             projectId: z.string().min(1),
@@ -254,13 +514,6 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
                 : err instanceof WorkspaceNotFoundError
                   ? 'not_found'
                   : 'internal_error';
-            await logDiag({
-              requestId,
-              operation: 'mcp:tools/call:save_context_update',
-              connectionId: auth.connectionId,
-              status,
-              durationMs: performance.now() - startedAt,
-            }).catch(() => undefined);
             return toolError(
               status.toUpperCase(),
               err instanceof Error ? err.message : 'Failed to save update'
@@ -284,13 +537,6 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
           const startedAt = performance.now();
           const auth = await authorizeToolCall(ctx.http?.authInfo);
           if (!auth.ok) {
-            await logDiag({
-              requestId,
-              operation: 'mcp:tools/call:check_update_status',
-              connectionId: auth.connectionId,
-              status: auth.diagStatus,
-              durationMs: performance.now() - startedAt,
-            }).catch(() => undefined);
             return toolError(auth.errorCode, auth.message);
           }
 
@@ -308,13 +554,6 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
             }).catch(() => undefined);
             return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
           } catch (err) {
-            await logDiag({
-              requestId,
-              operation: 'mcp:tools/call:check_update_status',
-              connectionId: auth.connectionId,
-              status: 'internal_error',
-              durationMs: performance.now() - startedAt,
-            }).catch(() => undefined);
             return toolError(
               'INTERNAL_ERROR',
               err instanceof Error ? err.message : 'Failed to check update status'
@@ -328,7 +567,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
         {
           title: 'Suggest Task',
           description:
-            'Suggest a new task in the workspace (saved as pending_approval so the user retains control over planning).',
+            'Suggest a new task in Triage (pending human approval).',
           inputSchema: z.object({
             projectId: z.string().min(1),
             title: z.string().min(1),
@@ -341,23 +580,17 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
           const startedAt = performance.now();
           const auth = await authorizeToolCall(ctx.http?.authInfo);
           if (!auth.ok) {
-            await logDiag({
-              requestId,
-              operation: 'mcp:tools/call:suggest_task',
-              connectionId: auth.connectionId,
-              status: auth.diagStatus,
-              durationMs: performance.now() - startedAt,
-            }).catch(() => undefined);
             return toolError(auth.errorCode, auth.message);
           }
 
           try {
-            const created = await createTaskForUser(auth.userId, {
+            const created = await createTaskViaBus(auth.userId, {
               projectId: args.projectId,
               title: args.title,
               priority: args.priority,
               initialNote: args.initialNote,
-              approvalStatus: 'pending_approval',
+              actorType: 'ai',
+              sourceTool: 'mcp',
             });
             await logDiag({
               requestId,
@@ -379,7 +612,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
                         title: created.title,
                         approvalStatus: created.approvalStatus,
                       },
-                      message: 'Task suggestion saved for user approval.',
+                      message: 'Task suggestion saved in Triage for user approval.',
                     },
                     null,
                     2
@@ -390,13 +623,6 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
           } catch (err) {
             const status: DiagnosticStatus =
               err instanceof WorkspaceNotFoundError ? 'not_found' : 'internal_error';
-            await logDiag({
-              requestId,
-              operation: 'mcp:tools/call:suggest_task',
-              connectionId: auth.connectionId,
-              status,
-              durationMs: performance.now() - startedAt,
-            }).catch(() => undefined);
             return toolError(
               status.toUpperCase(),
               err instanceof Error ? err.message : 'Failed to suggest task'
@@ -408,7 +634,7 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
     {
       serverInfo: {
         name: 'agent-memory',
-        version: '0.1.0',
+        version: '0.2.0',
       },
     }
   );
@@ -426,7 +652,46 @@ export function createAgentMemoryMcpRouteHandlers(options?: {
   });
 
   async function handleWithCors(req: Request): Promise<Response> {
-    const res = await authedMcpHandler(req);
+    const authHeader = req.headers.get('authorization');
+    let res: Response;
+
+    if (authHeader && authHeader.startsWith('Bearer amc_')) {
+      const devboxAuth = await authenticateCaptureBearer(authHeader, 'mcp:read');
+      if (!devboxAuth.ok) {
+        const metaUrl = deriveProtectedResourceMetadataUrl(expectedResourceUrl);
+        const status = devboxAuth.reason === 'forbidden' ? 403 : 401;
+        res = new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: {
+              code: -32001,
+              message:
+                devboxAuth.reason === 'revoked'
+                  ? 'Devbox token revoked'
+                  : 'Unauthorized devbox token',
+            },
+            id: null,
+          }),
+          {
+            status,
+            headers: {
+              'Content-Type': 'application/json',
+              'WWW-Authenticate': `Bearer resource_metadata="${metaUrl}", error="${
+                devboxAuth.reason === 'forbidden' ? 'insufficient_scope' : 'invalid_token'
+              }", scope="profile"`,
+            },
+          }
+        );
+      } else {
+        res = await devboxAls.run(
+          { userId: devboxAuth.userId, connectionId: devboxAuth.connectionId },
+          () => mcpHandler(req)
+        );
+      }
+    } else {
+      res = await authedMcpHandler(req);
+    }
+
     const headers = new Headers(res.headers);
     for (const [k, v] of Object.entries(MCP_CORS_HEADERS)) {
       headers.set(k, v);

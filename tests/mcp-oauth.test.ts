@@ -11,8 +11,9 @@ import {
   deriveProtectedResourceMetadataUrl,
   resolveClerkIssuerUrl,
 } from '@/lib/mcp';
+import { issueCaptureToken } from '@/lib/authToken';
 import { createAgentMemoryMcpRouteHandlers } from '@/lib/mcpServerHandler';
-import { revokeAgentConnection } from '@/lib/workspace';
+import { createProjectForUser, revokeAgentConnection } from '@/lib/workspace';
 
 const RESOURCE_URL = 'https://agent-memory-jade.vercel.app/mcp';
 const CLERK_ISSUER = 'https://adequate-adder-6344.clerk.accounts.dev';
@@ -372,12 +373,14 @@ describe('Clerk OAuth 2.1 MCP Server & Metadata Discovery', () => {
       },
     });
 
+    await createProjectForUser(testUserId, { name: 'OAuth Test Workspace' });
+
     // 1. Authenticated retrieval
     const ctxRes = await handlers.POST(makeMcpCallRequest('get_task_context', {}, validToken));
     expect(ctxRes.status).toBe(200);
     const ctxParsed = await parseMcpToolJson(ctxRes);
     expect(ctxParsed.isError).toBe(false);
-    expect(ctxParsed.data.project.name).toBe('Agent Memory Core');
+    expect(ctxParsed.data.project.name).toBe('OAuth Test Workspace');
     const projectId = ctxParsed.data.project.id as string;
 
     // Track created connection ID for cleanup
@@ -388,6 +391,17 @@ describe('Clerk OAuth 2.1 MCP Server & Metadata Discovery', () => {
       .limit(1);
     expect(conn).toBeDefined();
     createdConnectionIds.push(conn.connectionId);
+
+    // 1b. Also verify scoped devbox amc_ Bearer token works on /mcp
+    const devboxTok = await issueCaptureToken(testUserId, { deviceName: 'oauth-test-box' });
+    createdConnectionIds.push(devboxTok.connectionId);
+    const devboxRes = await handlers.POST(
+      makeMcpCallRequest('list_projects_status', {}, devboxTok.token)
+    );
+    expect(devboxRes.status).toBe(200);
+    const devboxParsed = await parseMcpToolJson(devboxRes);
+    expect(devboxParsed.isError).toBe(false);
+    expect(devboxParsed.data.projects[0].name).toBe('OAuth Test Workspace');
 
     // 2. Concurrent & repeated stateless HTTP tool calls
     const concurrentUpdates = await Promise.all(
